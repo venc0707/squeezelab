@@ -82,6 +82,13 @@ from squeezelab.data.quality import (
     render_markdown,
     series_summary_line,
 )
+from squeezelab.data.recorder_probe import (
+    DEFAULT_WS_URL,
+    probe_rest,
+    render_rest,
+    render_ws,
+    run_ws_probe,
+)
 from squeezelab.data.resample import (
     compare_layers,
     render_comparison,
@@ -284,6 +291,27 @@ def build_parser() -> argparse.ArgumentParser:
         "истории 15m, 1m, 1h, 4h, 1d (бисекция); coverage: карта наличия данных по месяцам",
     )
     probe.set_defaults(handler=cmd_bingx_probe_klines)
+
+    recorder_probe = sub.add_parser(
+        "bingx-probe-recorder",
+        parents=[common],
+        help="проба API для рекордера и истории funding: OI, funding, время биржи, поток сделок",
+    )
+    recorder_probe.add_argument(
+        "--symbol", default=None, help="по умолчанию первая из symbols.yaml"
+    )
+    recorder_probe.add_argument(
+        "--base-url", default=LIVE_BASE_URL, help=f"REST, по умолчанию {LIVE_BASE_URL}"
+    )
+    recorder_probe.add_argument(
+        "--ws-url", default=DEFAULT_WS_URL, help=f"WebSocket, по умолчанию {DEFAULT_WS_URL}"
+    )
+    recorder_probe.add_argument(
+        "--ws-seconds", type=float, default=20.0, help="сколько секунд слушать поток сделок"
+    )
+    recorder_probe.add_argument("--skip-rest", action="store_true", help="не проверять REST")
+    recorder_probe.add_argument("--skip-ws", action="store_true", help="не проверять WebSocket")
+    recorder_probe.set_defaults(handler=cmd_bingx_probe_recorder)
 
     auth = sub.add_parser(
         "bingx-auth-check",
@@ -898,6 +926,44 @@ def cmd_data_download(args: argparse.Namespace) -> int:
             "(их больше не запрашивают; полный список: `data check`)"
         )
     return exit_code
+
+
+def cmd_bingx_probe_recorder(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+    except ConfigError as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.skip_rest and args.skip_ws:
+        print("ОШИБКА: --skip-rest и --skip-ws вместе: проверять нечего", file=sys.stderr)
+        return EXIT_CONFIG
+    if not 1 <= args.ws_seconds <= 300:
+        print("ОШИБКА: --ws-seconds: ожидается число от 1 до 300", file=sys.stderr)
+        return EXIT_CONFIG
+    symbol = args.symbol or cfg.symbols.symbols[0].symbol
+    configure_logging(cfg.app.log_level)
+    print(f"Проба API рекордера: символ {symbol}")
+    print(f"Локальное время сейчас: {format_ts(int(time.time() * 1000))} (по часам этой машины)\n")
+
+    rest_ok: bool | None = None
+    ws_ok: bool | None = None
+    if not args.skip_rest:
+        with BingXPublicClient(args.base_url) as client:
+            results = probe_rest(client, symbol, sleep=time.sleep)
+        for line in render_rest(results):
+            print(line)
+        rest_ok = any(r.ok for r in results)
+        answered = ", ".join(r.name for r in results if r.ok) or "ни один"
+        silent = ", ".join(r.name for r in results if not r.ok) or "нет"
+        print(f"\nREST ответили: {answered}; не ответили: {silent}\n")
+    if not args.skip_ws:
+        print(f"Слушаю поток сделок {args.ws_seconds:g} с...")
+        ws_result = run_ws_probe(args.ws_url, symbol, args.ws_seconds)
+        for line in render_ws(ws_result):
+            print(line)
+        ws_ok = ws_result.ok
+    attempted = [flag for flag in (rest_ok, ws_ok) if flag is not None]
+    return EXIT_OK if any(attempted) else EXIT_FAILURE
 
 
 def _mask_key(key: str) -> str:
