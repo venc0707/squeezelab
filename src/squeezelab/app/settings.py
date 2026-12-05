@@ -101,6 +101,19 @@ class RecorderConfig(_Strict):
     # Нижняя граница 10 с — защита от случайного шквала запросов (лимит биржи 500 за 10 с).
     oi_interval_s: int = Field(default=60, ge=10, le=3600)
     funding_interval_s: int = Field(default=60, ge=10, le=3600)
+    # В чём биржа отдаёт openInterest (в ответе единица не названа). usdt: в USDT, base: в монетах
+    # (BNB), contracts: в контрактах (размер неизвестен, расчётные поля пустые). Сырое значение и
+    # эта единица пишутся в каждую строку, поэтому ошибку в догадке можно исправить задним числом.
+    oi_value_unit: Literal["usdt", "base", "contracts"] = "usdt"
+    # Минутная корзина сделок финализируется через столько секунд после конца минуты, чтобы
+    # поймать запоздавшие сообщения (поправка A).
+    trade_finalize_delay_s: float = Field(default=5.0, ge=0, le=60)
+    ws_silence_timeout_s: int = Field(default=30, ge=5, le=600)  # «немой» поток: переподключение
+    flush_interval_s: int = Field(default=300, ge=10, le=3600)  # сброс накопленного на диск
+    gap_alert_after_s: int = Field(default=300, ge=10, le=86_400)  # разрыв длиннее: тревога
+    disk_alert_percent: int = Field(default=80, ge=1, le=99)  # диск заполнен больше: тревога
+    clock_check_interval_s: int = Field(default=3600, ge=60, le=86_400)
+    clock_max_offset_ms: int = Field(default=2000, ge=100, le=60_000)
 
     @field_validator("symbols")
     @classmethod

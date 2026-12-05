@@ -16,6 +16,14 @@ recorder:
   symbols: [BNB-USDT]
   oi_interval_s: 60       # опрос открытого интереса, секунд (10..3600)
   funding_interval_s: 60  # опрос текущей и следующей ставки funding, секунд (10..3600)
+  oi_value_unit: usdt           # в чём биржа отдаёт openInterest: usdt, base или contracts (проверяется записью)
+  trade_finalize_delay_s: 5     # выдержка минутной корзины сделок после конца минуты, секунд
+  ws_silence_timeout_s: 30      # тишина в потоке дольше этого: переподключение, событие gap
+  flush_interval_s: 300         # как часто накопленное сбрасывается на диск (при падении теряется не больше)
+  gap_alert_after_s: 300        # разрыв длиннее этого шлёт тревогу в Telegram
+  disk_alert_percent: 80        # диск заполнен больше этого процента: тревога
+  clock_check_interval_s: 3600  # сверка часов с биржей
+  clock_max_offset_ms: 2000     # расхождение больше этого: предупреждение, минуты помечаются неполными
 # Загрузка и докачка свечей (Phase 01): пары и ТФ, которые держит в порядке `data sync`
 # (таймер squeezelab-sync). Лежит здесь, а не в symbols.yaml, по той же причине.
 downloader:
