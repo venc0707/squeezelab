@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -131,6 +132,7 @@ class SegmentStore:
         self.schema = STREAMS[stream]
         self.key = KEYS[stream]
         self.root = Path(data_dir) / "recorder" / stream
+        self._seq = 0
 
     # ------------------------------------------------------------------- пути
 
@@ -176,7 +178,11 @@ class SegmentStore:
             by_day.setdefault(day_of(int(row[self.key])), []).append(row)
         for day, day_rows in sorted(by_day.items()):
             first = min(int(r[self.key]) for r in day_rows)
-            path = self.segment_dir(symbol, day) / f"{first:013d}-{uuid.uuid4().hex[:8]}.parquet"
+            # Имя начинается со времени записи: порядок имён = порядок записи, поэтому при
+            # одинаковом ключе в двух сегментах побеждает более поздняя запись.
+            self._seq += 1
+            name = f"{time.time_ns():020d}-{self._seq:06d}-{first:013d}-{uuid.uuid4().hex[:6]}"
+            path = self.segment_dir(symbol, day) / f"{name}.parquet"
             _atomic_write_table(path, pa.Table.from_pylist(day_rows, schema=self.schema))
         return len(rows)
 
@@ -286,11 +292,26 @@ class EventLog:
     def __init__(self, data_dir: Path | str) -> None:
         self.path = Path(data_dir) / "recorder" / "recorder_events.jsonl"
 
+    def _ends_with_newline(self) -> bool:
+        """Пустой или отсутствующий файл считается законченным; оборванная строка нет."""
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    return True
+                handle.seek(-1, os.SEEK_END)
+                return handle.read(1) == b"\n"
+        except FileNotFoundError:
+            return True
+
     def append(self, event: dict[str, Any]) -> None:
         line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Если прошлая запись оборвалась на середине строки (падение), начинаем с новой строки:
+        # иначе новое событие склеилось бы с обрывком и пропало при чтении.
+        prefix = "" if self._ends_with_newline() else "\n"
         with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
+            handle.write(prefix + line)
             handle.flush()
             os.fsync(handle.fileno())
 

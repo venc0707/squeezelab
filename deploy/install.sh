@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Установка таймеров squeezelab-sync и squeezelab-backup. Идемпотентна: повторный запуск ничего
-# не меняет, если шаблоны и параметры те же.
+# Установка таймеров squeezelab-sync и squeezelab-backup и службы squeezelab-recorder (рекордер).
+# Идемпотентна: повторный запуск ничего не меняет, если шаблоны и параметры те же.
 #
-#   sudo deploy/install.sh [--dry-run]
+#   sudo deploy/install.sh [--dry-run] [--without-recorder]
 #
+# Службу рекордера перед установкой лучше проверить вручную: `squeezelab record --max-seconds 3600`.
 # Параметры (переменные окружения, по умолчанию как на сервере проекта):
 #   SQUEEZELAB_DATA_DIR    каталог данных          /srv/data/squeezelab
 #   SQUEEZELAB_BACKUP_DIR  каталог копии           /var/backups/squeezelab
@@ -12,11 +13,13 @@
 set -euo pipefail
 
 DRY_RUN=0
+WITH_RECORDER=1
 for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN=1 ;;
+        --without-recorder) WITH_RECORDER=0 ;;
         -h | --help)
-            sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -33,6 +36,9 @@ SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 RUN_USER="${SQUEEZELAB_USER:-${SUDO_USER:-}}"
 RSYNC="${RSYNC_BIN:-$(command -v rsync || true)}"
 UNITS=(squeezelab-sync.service squeezelab-sync.timer squeezelab-backup.service squeezelab-backup.timer)
+if [[ "$WITH_RECORDER" == "1" ]]; then
+    UNITS+=(squeezelab-recorder.service)
+fi
 
 fail() {
     echo "ОШИБКА: $*" >&2
@@ -64,6 +70,7 @@ render() { # шаблон -> stdout
 }
 
 changed=0
+recorder_changed=0
 for unit in "${UNITS[@]}"; do
     template="$WORKDIR/deploy/$unit"
     target="$SYSTEMD_DIR/$unit"
@@ -80,6 +87,7 @@ for unit in "${UNITS[@]}"; do
         continue
     fi
     changed=1
+    [[ "$unit" == "squeezelab-recorder.service" ]] && recorder_changed=1
     if [[ "$DRY_RUN" == "1" ]]; then
         echo "[dry-run] записал бы $target"
         rm -f "$rendered"
@@ -92,7 +100,8 @@ for unit in "${UNITS[@]}"; do
 done
 
 if [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] создал бы $BACKUP_DIR и включил бы таймеры squeezelab-sync и squeezelab-backup"
+    echo "[dry-run] создал бы $BACKUP_DIR и включил бы таймеры squeezelab-sync, squeezelab-backup"
+    [[ "$WITH_RECORDER" == "1" ]] && echo "[dry-run] включил бы службу squeezelab-recorder"
     exit 0
 fi
 
@@ -108,6 +117,11 @@ if [[ "${SKIP_SYSTEMCTL:-0}" == "1" ]]; then
 else
     systemctl daemon-reload
     systemctl enable --now squeezelab-sync.timer squeezelab-backup.timer
+    if [[ "$WITH_RECORDER" == "1" ]]; then
+        systemctl enable --now squeezelab-recorder.service
+        [[ "$recorder_changed" == "1" ]] && systemctl restart squeezelab-recorder.service
+        systemctl --no-pager --lines=0 status squeezelab-recorder.service || true
+    fi
     systemctl list-timers 'squeezelab-*' --no-pager || true
 fi
 if [[ "$changed" == "0" ]]; then

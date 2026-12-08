@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
+import signal
 import sys
 import time
 from collections.abc import Sequence
@@ -89,6 +91,7 @@ from squeezelab.data.recorder_probe import (
     render_ws,
     run_ws_probe,
 )
+from squeezelab.data.recorder_runtime import Alerts, Recorder, build_alert_sender
 from squeezelab.data.resample import (
     compare_layers,
     render_comparison,
@@ -312,6 +315,25 @@ def build_parser() -> argparse.ArgumentParser:
     recorder_probe.add_argument("--skip-rest", action="store_true", help="не проверять REST")
     recorder_probe.add_argument("--skip-ws", action="store_true", help="не проверять WebSocket")
     recorder_probe.set_defaults(handler=cmd_bingx_probe_recorder)
+
+    record = sub.add_parser(
+        "record",
+        parents=[common],
+        help="рекордер: непрерывно писать сделки (минутные корзины), OI и funding",
+    )
+    record.add_argument(
+        "--base-url", default=LIVE_BASE_URL, help=f"REST, по умолчанию {LIVE_BASE_URL}"
+    )
+    record.add_argument(
+        "--ws-url", default=DEFAULT_WS_URL, help=f"WebSocket, по умолчанию {DEFAULT_WS_URL}"
+    )
+    record.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="остановиться сам через столько секунд (пробный запуск); по умолчанию без предела",
+    )
+    record.set_defaults(handler=cmd_record)
 
     auth = sub.add_parser(
         "bingx-auth-check",
@@ -926,6 +948,57 @@ def cmd_data_download(args: argparse.Namespace) -> int:
             "(их больше не запрашивают; полный список: `data check`)"
         )
     return exit_code
+
+
+async def _run_recorder(recorder: Recorder, max_seconds: float | None) -> None:
+    """Запускает рекордер до сигнала SIGTERM или SIGINT (Ctrl+C) или до `max_seconds`."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:  # Windows: обработчик через signal.signal
+            signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(stop.set))
+    if max_seconds is not None:
+        loop.call_later(max_seconds, stop.set)
+    await recorder.run(stop)
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        secrets = load_telegram_secrets(args.env_file)
+    except ConfigError as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        print("ОШИБКА: --max-seconds: ожидается положительное число", file=sys.stderr)
+        return EXIT_CONFIG
+    configure_logging(cfg.app.log_level, secrets.secret_values())
+    data_dir = resolve_data_dir(cfg.app)
+    rec = cfg.app.recorder
+    send = build_alert_sender(secrets)
+    print(f"Рекордер SqueezeLab {__version__}", flush=True)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})", flush=True)
+    print(f"Пары: {', '.join(rec.symbols)}", flush=True)
+    print(
+        f"Опрос: OI каждые {rec.oi_interval_s} с, funding каждые {rec.funding_interval_s} с; "
+        f"единица OI: {rec.oi_value_unit}; выдержка корзины {rec.trade_finalize_delay_s:g} с",
+        flush=True,
+    )
+    print(f"Тревоги в Telegram: {'включены' if send else 'выключены (нет настроек)'}", flush=True)
+    with BingXPublicClient(args.base_url) as rest:
+        recorder = Recorder(
+            rec,
+            data_dir.path,
+            rest=rest,
+            ws_url=args.ws_url,
+            alerts=Alerts(send),
+            version=__version__,
+        )
+        asyncio.run(_run_recorder(recorder, args.max_seconds))
+    print("Рекордер остановлен штатно", flush=True)
+    return EXIT_OK
 
 
 def cmd_bingx_probe_recorder(args: argparse.Namespace) -> int:

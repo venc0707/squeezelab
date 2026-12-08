@@ -35,7 +35,7 @@ from typing import Any
 
 from websockets.asyncio.client import connect
 
-from squeezelab.app.settings import RecorderConfig
+from squeezelab.app.settings import RecorderConfig, TelegramSecrets
 from squeezelab.data.bingx_rest import BingXError, BingXPublicClient
 from squeezelab.data.recorder_core import (
     MINUTE_MS,
@@ -60,6 +60,7 @@ from squeezelab.data.recorder_store import (
     load_state,
     save_state,
 )
+from squeezelab.notify.telegram import TelegramClient, TelegramError
 
 log = logging.getLogger("squeezelab.recorder")
 
@@ -667,3 +668,23 @@ class Recorder:
                         f"(порог {self.cfg.disk_alert_percent} %)",
                     )
             await self._sleep(self.timing.disk_s)
+
+
+def build_alert_sender(secrets: TelegramSecrets) -> Callable[[str], None] | None:
+    """Отправитель тревог в Telegram или `None`, если Telegram не настроен."""
+    token = secrets.telegram_bot_token
+    if token is None or not secrets.telegram_chat_ids:
+        return None
+    chat_ids = list(secrets.telegram_chat_ids)
+    proxy = secrets.telegram_proxy_url
+
+    def send(text: str) -> None:
+        # Короткий тайм-аут: тревога не должна задерживать запись (она идёт в отдельном потоке).
+        with TelegramClient(token, chat_ids, proxy=proxy, timeout=5.0) as client:
+            for chat_id in chat_ids:
+                try:
+                    client.send_message(chat_id, text)
+                except TelegramError as exc:
+                    log.warning("Telegram: тревога в чат %s не отправлена: %s", chat_id, exc)
+
+    return send

@@ -1,0 +1,38 @@
+# SqueezeLab: рекордер сделок, OI и funding (`squeezelab record`), работает постоянно.
+# Заменяет заготовку юнита: правьте этот шаблон, а не установленный файл в /etc/systemd/system.
+# Шаблон: @USER@, @WORKDIR@ и @DATA_DIR@ подставляет deploy/install.sh.
+#
+# Рекордер должен работать без перерывов: OI и сделки у биржи задним числом не получить. Он сам
+# переподключается к бирже и описывает любой разрыв событием gap, а этот юнит перезапускает его
+# после падения (Restart=always, без лимита перезапусков).
+[Unit]
+Description=SqueezeLab: рекордер сделок, OI и funding (record)
+Documentation=file://@WORKDIR@/docs/runbook.md
+After=network-online.target
+Wants=network-online.target
+# Данные лежат на отдельном диске: без него не запускаться, чтобы не писать на системный.
+RequiresMountsFor=@DATA_DIR@
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@WORKDIR@
+Environment=SQUEEZELAB_DATA_DIR=@DATA_DIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@WORKDIR@/.venv/bin/squeezelab record
+Restart=always
+RestartSec=10
+# Штатная остановка (SIGTERM): финальный сброс накопленного и запись состояния.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Nice=5
+# Изоляция: пишет только в каталог данных.
+ProtectSystem=strict
+ReadWritePaths=@DATA_DIR@
+ProtectHome=read-only
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
