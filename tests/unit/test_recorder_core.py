@@ -431,3 +431,11 @@ def test_rest_errors_are_typed() -> None:
         fetch_server_time(client)
     with pytest.raises(BingXHTTPError):
         fetch_open_interest(client, SYMBOL)  # 404
+
+
+def test_id_gap_marks_every_minute_between_the_neighbouring_trades() -> None:
+    agg = TradeAggregator(M0)
+    agg.add(trade(1), recv_ms=0)
+    agg.add(trade(9, minute=M0 + 2 * MINUTE_MS), recv_ms=0)
+    bars = agg.pop_ready(M0 + 4 * MINUTE_MS, covered)
+    assert [bar.complete for bar in bars] == [False, False, False]

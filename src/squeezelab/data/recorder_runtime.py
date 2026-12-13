@@ -2,8 +2,9 @@
 
 Что делает `Recorder.run`:
 
-- по каждой паре держит WebSocket `{пара}@trade` (gzip, ответ `Pong` на `Ping`), копит сделки в
-  минутные корзины (`recorder_core.TradeAggregator`), финализирует их с выдержкой;
+- по каждой паре держит `ws_connections` параллельных WebSocket `{пара}@trade` (gzip, ответ
+  `Pong` на `Ping`), отсеивает повторы по id сделки (разрыв потока только когда замолчали все),
+  копит сделки в минутные корзины (`recorder_core.TradeAggregator`), финализирует их с выдержкой;
 - раз в `oi_interval_s` и `funding_interval_s` опрашивает REST: открытый интерес (с пересчётом по
   mark price: сырое значение, расчётная пара, цена и её вид) и premiumIndex (mark, index, funding);
 - следит за целостностью: переподключается с нарастающей паузой, «немой» поток (нет сообщений
@@ -90,6 +91,7 @@ class RecorderTiming:
     ack_timeout_s: float = 10.0
     restart_s: float = 5.0  # пауза перед перезапуском упавшей внутренней задачи
     finalize_delay_s: float = 5.0
+    stagger_s: float = 7.0  # сдвиг старта соседних соединений, чтобы не замирали разом
 
     @classmethod
     def from_config(cls, cfg: RecorderConfig) -> RecorderTiming:
@@ -135,13 +137,24 @@ class Alerts:
 
 
 @dataclass
+class Link:
+    """Одно из параллельных соединений пары."""
+
+    index: int
+    up: bool = False
+    up_since_ms: int = 0
+    last_alive_ms: int = 0  # последнее любое сообщение, включая Ping
+    proven_ms: int = 0  # ответ на подписку или сделка
+    remote: str = ""  # адрес сервера биржи, для разбора обрывов
+
+
+@dataclass
 class SymbolState:
     symbol: str
     aggregator: TradeAggregator
     coverage: CoverageTracker = field(default_factory=CoverageTracker)
-    ws_up: bool = False
-    last_alive_ms: int = 0  # последнее любое сообщение, включая Ping
-    proven_ms: int = 0  # последнее доказательство живой подписки: ответ на неё или сделка
+    links: list[Link] = field(default_factory=list)
+    proven_ms: int = 0  # последнее доказательство живого потока: новая сделка или восстановление
     ws_gap: tuple[int, str] | None = None  # незакрытый разрыв потока: начало и причина
     rest: dict[str, RestTracker] = field(default_factory=dict)
     pending: dict[str, list[dict[str, Any]]] = field(
@@ -150,6 +163,10 @@ class SymbolState:
     premium: tuple[int, PremiumSample] | None = None
     reported_gaps: int = 0  # сколько id-разрывов уже описано событиями
     reported_missing: int = 0
+
+    @property
+    def ws_up(self) -> bool:
+        return any(link.up for link in self.links)
 
 
 class Recorder:
@@ -256,6 +273,7 @@ class Recorder:
                 TradeAggregator(
                     first_minute, finalize_delay_ms=int(self.timing.finalize_delay_s * 1000)
                 ),
+                links=[Link(i) for i in range(self.cfg.ws_connections)],
                 rest={name: RestTracker(name, symbol) for name in ("oi", "funding")},
             )
         await self._startup()
@@ -269,11 +287,10 @@ class Recorder:
             asyncio.create_task(self._supervise("disk", self._disk_loop), name="disk"),
         ]
         for st in self.symbols.values():
-            for name, loop in (
-                ("trades", self._trades_loop),
-                ("oi", self._oi_loop),
-                ("funding", self._funding_loop),
-            ):
+            for link in st.links:
+                run_link = partial(self._trades_loop, st, link)
+                tasks.append(asyncio.create_task(self._supervise("trades", run_link)))
+            for name, loop in (("oi", self._oi_loop), ("funding", self._funding_loop)):
                 tasks.append(asyncio.create_task(self._supervise(name, partial(loop, st))))
         try:
             await stop.wait()
@@ -415,16 +432,56 @@ class Recorder:
 
     # --------------------------------------------------------------- поток сделок
 
-    def _set_ws_state(self, st: SymbolState, up: bool, ts_ms: int) -> None:
-        st.ws_up = up
-        if up and self._clock_ok:
-            st.coverage.connect(ts_ms)
-        elif not up:
-            st.coverage.disconnect(ts_ms)
+    def _link_up(self, st: SymbolState, link: Link, ws: Any) -> None:
+        now = self._now_ms()
+        was_up = st.ws_up
+        address = getattr(ws, "remote_address", None)
+        link.remote = str(address[0]) if address else ""
+        link.up = True
+        link.up_since_ms = link.last_alive_ms = link.proven_ms = now
+        if was_up:
+            return  # поток не прерывался; минуты подтверждают только новые сделки
+        st.proven_ms = now
+        if self._clock_ok:
+            st.coverage.connect(now)
+        if st.ws_gap is not None:
+            self._record_gap("trades", st.symbol, st.ws_gap[0], now, "ws_disconnect", st.ws_gap[1])
+            st.ws_gap = None
 
-    async def _trades_loop(self, st: SymbolState) -> None:
+    def _link_down(self, st: SymbolState, link: Link, detail: str) -> None:
+        was_up, link.up = link.up, False
+        number = link.index + 1
+        if was_up:
+            self._event(
+                {
+                    "type": "ws_reconnect",
+                    "symbol": st.symbol,
+                    "connection": number,
+                    "lived_s": round((link.last_alive_ms - link.up_since_ms) / 1000, 1),
+                    "remote": link.remote,
+                    "detail": detail,
+                }
+            )
+        if st.ws_up:
+            log.info(
+                "WebSocket %s #%d (%s): %s; поток идёт по другому соединению",
+                st.symbol,
+                number,
+                link.remote,
+                detail,
+            )
+            return
+        st.coverage.disconnect(st.proven_ms)
+        if st.ws_gap is None:
+            st.ws_gap = (st.proven_ms or self._started_ms, detail)
+        else:
+            st.ws_gap = (st.ws_gap[0], detail)
+        log.warning("WebSocket %s #%d (%s): %s", st.symbol, number, link.remote, detail)
+
+    async def _trades_loop(self, st: SymbolState, link: Link) -> None:
         t = self.timing
         backoff = t.backoff_start_s
+        await self._sleep(t.stagger_s * link.index)
         while True:
             try:
                 async with self._connect(
@@ -432,6 +489,7 @@ class Recorder:
                     proxy=None,
                     open_timeout=10,
                     ping_interval=None,
+                    close_timeout=1,  # замершее соединение не ждём
                     max_size=2**22,
                 ) as ws:
                     await ws.send(
@@ -443,32 +501,18 @@ class Recorder:
                             }
                         )
                     )
-                    await asyncio.wait_for(self._wait_ack(ws, st), timeout=t.ack_timeout_s)
-                    now = self._now_ms()
-                    st.last_alive_ms = st.proven_ms = now
-                    self._set_ws_state(st, True, now)
-                    if st.ws_gap is not None:
-                        self._record_gap(
-                            "trades", st.symbol, st.ws_gap[0], now, "ws_disconnect", st.ws_gap[1]
-                        )
-                        st.ws_gap = None
+                    await asyncio.wait_for(self._wait_ack(ws, st, link), timeout=t.ack_timeout_s)
+                    self._link_up(st, link, ws)
                     backoff = t.backoff_start_s
-                    await self._read_trades(ws, st)
+                    await self._read_trades(ws, st, link)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                detail = f"{type(exc).__name__}: {exc}"
-                if st.ws_up:
-                    self._set_ws_state(st, False, st.proven_ms)
-                if st.ws_gap is None:
-                    st.ws_gap = (st.proven_ms or self._started_ms, detail)
-                else:
-                    st.ws_gap = (st.ws_gap[0], detail)
-                log.warning("WebSocket %s: %s", st.symbol, detail)
+                self._link_down(st, link, f"{type(exc).__name__}: {exc}")
             await self._sleep(backoff)
             backoff = min(backoff * 2, t.backoff_max_s)
 
-    async def _wait_ack(self, ws: Any, st: SymbolState) -> None:
+    async def _wait_ack(self, ws: Any, st: SymbolState, link: Link) -> None:
         while True:
             raw = await ws.recv()
             text = decode_message(raw)
@@ -483,32 +527,32 @@ class Recorder:
                 if payload.get("code") != 0:
                     raise RuntimeError(f"подписка отклонена: {text[:200]}")
                 return
-            self._handle_text(st, text, self._now_ms())  # сделки могли прийти раньше ответа
+            self._handle_text(st, link, text, self._now_ms())  # сделки раньше ответа
 
-    async def _read_trades(self, ws: Any, st: SymbolState) -> None:
+    async def _read_trades(self, ws: Any, st: SymbolState, link: Link) -> None:
         silence_ms = int(self.timing.silence_s * 1000)
         no_trades_ms = int(self.timing.no_trades_s * 1000)
         poll = min(self.timing.silence_s, self.timing.tick_s)
         while True:
-            if self._now_ms() - st.proven_ms > no_trades_ms:
+            if self._now_ms() - link.proven_ms > no_trades_ms:
                 raise TimeoutError(f"нет сделок дольше {self.timing.no_trades_s:g} с")
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=poll)
             except TimeoutError:
-                if self._now_ms() - st.last_alive_ms > silence_ms:
+                if self._now_ms() - link.last_alive_ms > silence_ms:
                     raise TimeoutError(
                         f"тишина в потоке дольше {self.timing.silence_s:g} с"
                     ) from None
                 continue
             now = self._now_ms()
-            st.last_alive_ms = now
+            link.last_alive_ms = now
             text = decode_message(raw)
             if text.strip().lower() == "ping":
                 await ws.send("Pong")
                 continue
-            self._handle_text(st, text, now)
+            self._handle_text(st, link, text, now)
 
-    def _handle_text(self, st: SymbolState, text: str, recv_ms: int) -> None:
+    def _handle_text(self, st: SymbolState, link: Link, text: str, recv_ms: int) -> None:
         try:
             trades = parse_trade_message(text, st.symbol)
         except TradeParseError as exc:
@@ -518,9 +562,10 @@ class Recorder:
             return
         if not trades:
             return
-        st.proven_ms = recv_ms
-        for trade in trades:
-            st.aggregator.add(trade, recv_ms)
+        link.proven_ms = recv_ms
+        results = [st.aggregator.add(trade, recv_ms) for trade in trades]
+        if any(result != "duplicate" for result in results):
+            st.proven_ms = recv_ms
         stats = st.aggregator.stats
         if stats.id_gaps > st.reported_gaps:
             self._event(

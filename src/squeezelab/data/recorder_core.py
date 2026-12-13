@@ -188,10 +188,10 @@ class TradeAggregator:
         if self._last_id is not None and trade.trade_id > self._last_id + 1:
             self.stats.id_gaps += 1
             self.stats.missing_ids += trade.trade_id - self._last_id - 1
-            # потерянные сделки могли принадлежать и предыдущей минуте, и этой
-            if self._last_minute is not None:
-                self.mark_incomplete(self._last_minute)
-            self.mark_incomplete(trade.minute)
+            # потерянные сделки могли принадлежать любой минуте между соседними полученными
+            first = self._next if self._last_minute is None else max(self._last_minute, self._next)
+            for minute in range(first, trade.minute + 1, MINUTE_MS):
+                self.mark_incomplete(minute)
         if self._last_id is None or trade.trade_id > self._last_id:
             self._last_id = trade.trade_id
             self._last_minute = trade.minute

@@ -107,6 +107,15 @@ def _event_lines(events: list[dict[str, Any]]) -> list[str]:
         for (stream, reason), items in sorted(gaps.items())
     ] or ["  разрывов нет"]
     lines.append(f"  пропущено id сделок: {missing}")
+    remotes: dict[str, int] = defaultdict(int)
+    for event in events:
+        if event["type"] == "ws_reconnect":
+            remotes[event.get("remote") or "?"] += 1
+    if remotes:
+        lines.append(
+            "  обрывы отдельных соединений по адресам биржи: "
+            + ", ".join(f"{ip}: {n}" for ip, n in sorted(remotes.items()))
+        )
     if counts:
         lines.append("  прочее: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     return lines

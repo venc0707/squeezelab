@@ -995,7 +995,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     print(f"Пары: {', '.join(rec.symbols)}", flush=True)
     print(
         f"Опрос: OI каждые {rec.oi_interval_s} с, funding каждые {rec.funding_interval_s} с; "
-        f"единица OI: {rec.oi_value_unit}; выдержка корзины {rec.trade_finalize_delay_s:g} с",
+        f"единица OI: {rec.oi_value_unit}; выдержка корзины {rec.trade_finalize_delay_s:g} с; "
+        f"соединений на пару: {rec.ws_connections}",
         flush=True,
     )
     print(f"Тревоги в Telegram: {'включены' if send else 'выключены (нет настроек)'}", flush=True)

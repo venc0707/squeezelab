@@ -108,7 +108,11 @@ class RecorderConfig(_Strict):
     # Минутная корзина сделок финализируется через столько секунд после конца минуты, чтобы
     # поймать запоздавшие сообщения (поправка A).
     trade_finalize_delay_s: float = Field(default=5.0, ge=0, le=60)
-    ws_silence_timeout_s: int = Field(default=30, ge=5, le=600)  # «немой» поток: переподключение
+    # «Немой» поток: переподключение. Ping биржи приходит каждые ~5 с, 15 с это три пропуска.
+    ws_silence_timeout_s: int = Field(default=15, ge=5, le=600)
+    # Параллельные соединения на пару с отсевом повторов по id сделки: часть соединений с BingX
+    # замирает, и одного мало (наблюдение 2026-12-13).
+    ws_connections: int = Field(default=2, ge=1, le=4)
     # Ping идут, а сделок нет дольше этого: подписка считается умершей, переподключение и gap.
     ws_no_trades_timeout_s: int = Field(default=120, ge=10, le=3600)
     flush_interval_s: int = Field(default=300, ge=10, le=3600)  # сброс накопленного на диск

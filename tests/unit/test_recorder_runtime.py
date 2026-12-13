@@ -95,7 +95,14 @@ class Exchange:
 
 
 class Harness:
-    def __init__(self, data_dir: Path, start_ms: int, skew_ms: int = 0, **timing: float) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        start_ms: int,
+        skew_ms: int = 0,
+        connections: int = 1,
+        **timing: float,
+    ) -> None:
         self.data_dir = data_dir
         self.clock = Clock(start_ms)
         self.exchange = Exchange(self.clock, skew_ms)
@@ -112,6 +119,7 @@ class Harness:
             "backoff_start_s": 0.01,
             "backoff_max_s": 0.02,
             "restart_s": 0.01,
+            "stagger_s": 0.05,
         }
         values.update(timing)
         self.client = BingXPublicClient(
@@ -120,7 +128,7 @@ class Harness:
             max_retries=0,
         )
         self.recorder = Recorder(
-            RecorderConfig(disk_alert_percent=99),
+            RecorderConfig(disk_alert_percent=99, ws_connections=connections),
             data_dir,
             rest=self.client,
             timing=RecorderTiming(**values),
@@ -163,14 +171,35 @@ class Harness:
             lambda: self.state.aggregator.stats.trades + self.state.aggregator.stats.late > seen
         )
 
-    async def live(self, until_ms: int) -> None:
-        """Двигает часы шагами по 10 с; биржа всё это время шлёт Ping."""
+    async def live(self, until_ms: int, sockets: list[FakeSocket] | None = None) -> None:
+        """Двигает часы шагами по 10 с; биржа всё это время шлёт Ping (в `sockets`)."""
         while self.clock.ms < until_ms:
             self.clock.ms = min(until_ms, self.clock.ms + 10_000)
-            socket = self.socket
-            pongs = socket.sent.count("Pong")
-            socket.inbox.put_nowait("Ping")
-            await until(lambda: socket.sent.count("Pong") > pongs)  # noqa: B023
+            targets = sockets or [self.socket]
+            pongs = [s.sent.count("Pong") for s in targets]
+            for target in targets:
+                target.inbox.put_nowait("Ping")
+            await until(
+                lambda: all(s.sent.count("Pong") > n for s, n in zip(targets, pongs, strict=True))  # noqa: B023
+            )
+
+    async def deliver(self, sockets: list[FakeSocket], trade_id: int, ts_ms: int) -> None:
+        """Одна и та же сделка по нескольким соединениям."""
+        item = {"t": str(trade_id), "q": "1", "p": "500", "T": ts_ms, "m": False}
+        body = {"code": 0, "dataType": f"{SYMBOL}@trade", "data": [item]}
+        stats = self.state.aggregator.stats
+        expected = stats.trades + stats.late + stats.duplicates + len(sockets)
+        for socket in sockets:
+            socket.inbox.put_nowait(json.dumps(body))
+        await until(lambda: stats.trades + stats.late + stats.duplicates == expected)
+
+    async def linked(self, sockets: int) -> None:
+        """Ждёт, пока создано `sockets` соединений и все линии пары подняты."""
+        await until(
+            lambda: (
+                len(self.exchange.sockets) == sockets and all(link.up for link in self.state.links)
+            )
+        )
 
 
 async def until(predicate: Callable[[], object], timeout: float = 5.0) -> None:
@@ -254,6 +283,61 @@ def test_dead_subscription_with_live_pings_is_reconnected(tmp_path: Path) -> Non
     assert gap["start_ms"] == M0
     assert "нет сделок" in gap["detail"]
     assert all(not bar["complete"] for bar in read_trade_bars(tmp_path, SYMBOL))
+
+
+def test_one_frozen_connection_loses_nothing(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path, M0 - 10_000, connections=2) as h:
+            await h.linked(2)
+            first, second = h.exchange.sockets
+            await h.live(M0 + 1_000, [first, second])
+            await h.deliver([first, second], 1, M0 + 500)
+            await h.live(M0 + 40_000, [second])  # первое замерло
+            await h.linked(3)
+            third = h.socket
+            await h.deliver([second, third], 2, M0 + 40_000)
+            await h.live(M0 + 66_000, [second, third])
+            await h.deliver([second, third], 3, M0 + 60_500)
+            await until(lambda: h.bars)
+            bar = h.bars[0]
+            assert (bar["ts_min"], bar["complete"], bar["buy_n"]) == (M0, True, 2)
+
+    asyncio.run(scenario())
+    assert gaps(tmp_path, "trades") == []
+    (lost,) = read_events(tmp_path, types={"ws_reconnect"})
+    assert lost["connection"] == 1
+
+
+def test_all_connections_frozen_is_one_gap(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path, M0, connections=2) as h:
+            await h.linked(2)
+            await h.deliver(h.exchange.sockets, 1, M0 + 100)
+            h.clock.ms = M0 + 40_000
+            await h.linked(4)
+
+    asyncio.run(scenario())
+    (gap,) = gaps(tmp_path, "trades")
+    assert (gap["start_ms"], gap["end_ms"]) == (M0, M0 + 40_000)
+    assert len(read_events(tmp_path, types={"ws_reconnect"})) == 2
+
+
+def test_trades_lost_between_connections_make_the_minute_incomplete(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path, M0 - 10_000, connections=2) as h:
+            await h.linked(2)
+            first, second = h.exchange.sockets
+            await h.live(M0 + 1_000, [first, second])
+            await h.deliver([first, second], 1, M0 + 500)
+            second.inbox.put_nowait(ConnectionError("обрыв"))  # а первое замерло молча
+            await h.linked(3)
+            await h.deliver([h.socket], 5, M0 + 2_000)  # сделки 2..4 не получены
+            await h.live(M0 + 66_000, [first, h.socket])
+            await h.deliver([first, h.socket], 6, M0 + 60_500)
+            await until(lambda: h.bars)
+            assert h.bars[0]["complete"] is False
+
+    asyncio.run(scenario())
 
 
 def test_ongoing_outage_alerts_before_recovery_and_survives_stop(tmp_path: Path) -> None:
