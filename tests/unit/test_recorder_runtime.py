@@ -338,6 +338,23 @@ def test_trades_lost_between_connections_make_the_minute_incomplete(tmp_path: Pa
             assert h.bars[0]["complete"] is False
 
     asyncio.run(scenario())
+    (lost,) = read_events(tmp_path, types={"trade_id_gap"})
+    assert lost["missing_ids"] == 3
+
+
+def test_late_trade_ids_keep_the_minute_complete(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with Harness(tmp_path, M0 - 10_000) as h:
+            await h.live(M0 + 1_000)
+            for trade_id in (1, 3, 2):
+                await h.deliver([h.socket], trade_id, M0 + 500)
+            await h.live(M0 + 66_000)
+            await h.deliver([h.socket], 4, M0 + 60_500)
+            await until(lambda: h.bars)
+            assert (h.bars[0]["complete"], h.bars[0]["buy_n"]) == (True, 3)
+
+    asyncio.run(scenario())
+    assert read_events(tmp_path, types={"trade_id_gap"}) == []
 
 
 def test_ongoing_outage_alerts_before_recovery_and_survives_stop(tmp_path: Path) -> None:

@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from squeezelab.data.bingx_rest import (
@@ -135,13 +135,23 @@ class _Bucket:
     incomplete: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _Hole:
+    """Ещё не полученные id и минуты, которым эти сделки могли принадлежать."""
+
+    first_id: int
+    last_id: int
+    first_minute: int
+    last_minute: int
+
+
 @dataclass
 class AggregatorStats:
     trades: int = 0
     duplicates: int = 0
     late: int = 0
-    id_gaps: int = 0  # сколько раз id сделок пошли не подряд
-    missing_ids: int = 0  # сколько id пропущено суммарно
+    id_gaps: int = 0  # пропуски id, не заполнившиеся до закрытия минуты
+    missing_ids: int = 0  # сколько id так и не пришло
 
 
 AddResult = Literal["ok", "duplicate", "late"]
@@ -163,6 +173,7 @@ class TradeAggregator:
         self._id_memory = id_memory
         self._last_id: int | None = None
         self._last_minute: int | None = None
+        self._holes: list[_Hole] = []
         self.stats = AggregatorStats()
 
     @property
@@ -186,12 +197,16 @@ class TradeAggregator:
             return "duplicate"
         self._remember(trade.trade_id)
         if self._last_id is not None and trade.trade_id > self._last_id + 1:
-            self.stats.id_gaps += 1
-            self.stats.missing_ids += trade.trade_id - self._last_id - 1
-            # потерянные сделки могли принадлежать любой минуте между соседними полученными
+            # Биржа присылает сделки не строго по порядку: это ещё не потеря. Решается при
+            # закрытии минуты, которой пропущенные сделки могли принадлежать.
             first = self._next if self._last_minute is None else max(self._last_minute, self._next)
-            for minute in range(first, trade.minute + 1, MINUTE_MS):
-                self.mark_incomplete(minute)
+            hole = _Hole(self._last_id + 1, trade.trade_id - 1, first, trade.minute)
+            if first > trade.minute:  # эти минуты уже записаны: ждать нечего
+                self._count_loss(hole)
+            else:
+                self._holes.append(hole)
+        elif self._last_id is not None and trade.trade_id < self._last_id:
+            self._fill(trade.trade_id)
         if self._last_id is None or trade.trade_id > self._last_id:
             self._last_id = trade.trade_id
             self._last_minute = trade.minute
@@ -212,6 +227,34 @@ class TradeAggregator:
         self.stats.trades += 1
         return "ok"
 
+    def _fill(self, trade_id: int) -> None:
+        """Опоздавшая сделка пришла: убирает её id из ожидаемых."""
+        for index, hole in enumerate(self._holes):
+            if hole.first_id <= trade_id <= hole.last_id:
+                rest = [
+                    replace(hole, first_id=low, last_id=high)
+                    for low, high in ((hole.first_id, trade_id - 1), (trade_id + 1, hole.last_id))
+                    if low <= high
+                ]
+                self._holes[index : index + 1] = rest
+                return
+
+    def _count_loss(self, hole: _Hole) -> None:
+        self.stats.id_gaps += 1
+        self.stats.missing_ids += hole.last_id - hole.first_id + 1
+
+    def _close_holes(self, minute_ms: int) -> None:
+        """Перед записью минуты: что так и не пришло, считается потерянным."""
+        waiting: list[_Hole] = []
+        for hole in self._holes:
+            if hole.first_minute > minute_ms:
+                waiting.append(hole)
+                continue
+            self._count_loss(hole)
+            for minute in range(minute_ms, hole.last_minute + 1, MINUTE_MS):
+                self.mark_incomplete(minute)
+        self._holes = waiting
+
     def pop_ready(self, now_ms: int, covers: Callable[[int, int], bool]) -> list[TradeBar]:
         """Готовые строки за минуты, закончившиеся не позже `now_ms - выдержка`.
 
@@ -221,6 +264,7 @@ class TradeAggregator:
         bars: list[TradeBar] = []
         while self._next + MINUTE_MS + self._delay <= now_ms:
             minute = self._next
+            self._close_holes(minute)
             bucket = self._buckets.pop(minute, None)
             covered = covers(minute, minute + MINUTE_MS)
             if bucket is not None:

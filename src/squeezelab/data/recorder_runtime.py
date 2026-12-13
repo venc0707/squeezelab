@@ -398,6 +398,7 @@ class Recorder:
                 self._covers(st, self._offset_ms, now),
             )
             st.pending["trades_1m"].extend(b.as_row() for b in bars)
+            self._report_id_gaps(st)
         await self._flush()
         for gap in self._open_gaps():
             self._record_gap(
@@ -566,6 +567,8 @@ class Recorder:
         results = [st.aggregator.add(trade, recv_ms) for trade in trades]
         if any(result != "duplicate" for result in results):
             st.proven_ms = recv_ms
+
+    def _report_id_gaps(self, st: SymbolState) -> None:
         stats = st.aggregator.stats
         if stats.id_gaps > st.reported_gaps:
             self._event(
@@ -669,6 +672,7 @@ class Recorder:
                 if st.ws_up:  # минута закрывается только после сделки из следующей
                     horizon = min(horizon, st.proven_ms - off + delay_ms)
                 bars = st.aggregator.pop_ready(horizon, self._covers(st, off, now))
+                self._report_id_gaps(st)
                 if bars:
                     st.pending["trades_1m"].extend(b.as_row() for b in bars)
                 st.coverage.prune(now - 2 * 3_600_000)

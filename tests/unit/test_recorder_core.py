@@ -216,8 +216,9 @@ def test_gap_in_trade_ids_marks_both_neighbouring_minutes_incomplete() -> None:
     agg.add(trade(10, M0), recv_ms=0)
     agg.add(trade(11, M0 + MINUTE_MS), recv_ms=0)
     agg.add(trade(15, M0 + MINUTE_MS, 5000), recv_ms=0)  # пропущены 12, 13, 14
-    assert (agg.stats.id_gaps, agg.stats.missing_ids) == (1, 3)
+    assert agg.stats.id_gaps == 0  # ещё ждём: сделки могли опоздать
     bars = agg.pop_ready(M0 + 2 * MINUTE_MS, covered)
+    assert (agg.stats.id_gaps, agg.stats.missing_ids) == (1, 3)
     assert [b.complete for b in bars] == [True, False]  # минута M0 цела, M0+1 потеряла сделки
 
 
@@ -226,16 +227,6 @@ def test_id_gap_between_minutes_marks_the_previous_minute_too() -> None:
     agg.add(trade(10, M0), recv_ms=0)
     agg.add(trade(20, M0 + MINUTE_MS), recv_ms=0)
     assert [b.complete for b in agg.pop_ready(M0 + 2 * MINUTE_MS, covered)] == [False, False]
-
-
-def test_out_of_order_arrival_counts_one_gap_for_the_skipped_id() -> None:
-    agg = TradeAggregator(M0)
-    for tid in (1, 3, 2, 4):
-        agg.add(trade(tid), recv_ms=0)
-    assert (
-        agg.stats.id_gaps == 1
-    )  # 1 -> 3 пропуск (id 2 пришёл позже, это потеря на момент прихода)
-    assert agg.stats.trades == 4
 
 
 def test_mark_incomplete_ignores_finalized_minutes() -> None:
@@ -439,3 +430,22 @@ def test_id_gap_marks_every_minute_between_the_neighbouring_trades() -> None:
     agg.add(trade(9, minute=M0 + 2 * MINUTE_MS), recv_ms=0)
     bars = agg.pop_ready(M0 + 4 * MINUTE_MS, covered)
     assert [bar.complete for bar in bars] == [False, False, False]
+
+
+def test_out_of_order_trade_is_not_a_loss() -> None:
+    agg = TradeAggregator(M0)
+    for trade_id in (1, 3, 2, 4):
+        agg.add(trade(trade_id), recv_ms=0)
+    (bar,) = agg.pop_ready(M0 + MINUTE_MS + 5_000, covered)
+    assert (bar.complete, bar.buy_n + bar.sell_n) == (True, 4)
+    assert (agg.stats.id_gaps, agg.stats.missing_ids) == (0, 0)
+
+
+def test_partly_filled_hole_counts_only_what_never_came() -> None:
+    agg = TradeAggregator(M0)
+    agg.add(trade(1), recv_ms=0)
+    agg.add(trade(6, minute=M0 + MINUTE_MS), recv_ms=0)
+    agg.add(trade(3), recv_ms=0)  # из 2..5 пришла только 3
+    bars = agg.pop_ready(M0 + 3 * MINUTE_MS, covered)
+    assert [bar.complete for bar in bars] == [False, False]
+    assert (agg.stats.id_gaps, agg.stats.missing_ids) == (2, 3)
