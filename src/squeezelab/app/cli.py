@@ -91,7 +91,9 @@ from squeezelab.data.recorder_probe import (
     render_ws,
     run_ws_probe,
 )
+from squeezelab.data.recorder_report import build_report
 from squeezelab.data.recorder_runtime import Alerts, Recorder, build_alert_sender
+from squeezelab.data.recorder_store import RecorderBusyError, RecorderStoreError
 from squeezelab.data.resample import (
     compare_layers,
     render_comparison,
@@ -334,6 +336,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="остановиться сам через столько секунд (пробный запуск); по умолчанию без предела",
     )
     record.set_defaults(handler=cmd_record)
+
+    report = sub.add_parser(
+        "record-report",
+        parents=[common],
+        help="отчёт по записи рекордера: полнота, разрывы, сверка с минутными свечами",
+    )
+    report.add_argument("--symbol", action="append", help="пара; по умолчанию из recorder.symbols")
+    report.add_argument("--start", help='начало, UTC: "ГГГГ-ММ-ДД ЧЧ:ММ"')
+    report.add_argument("--end", help="конец (не включается), UTC")
+    report.set_defaults(handler=cmd_record_report)
 
     auth = sub.add_parser(
         "bingx-auth-check",
@@ -996,9 +1008,36 @@ def cmd_record(args: argparse.Namespace) -> int:
             alerts=Alerts(send),
             version=__version__,
         )
-        asyncio.run(_run_recorder(recorder, args.max_seconds))
+        try:
+            asyncio.run(_run_recorder(recorder, args.max_seconds))
+        except RecorderBusyError as exc:
+            print(f"ОШИБКА: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
     print("Рекордер остановлен штатно", flush=True)
     return EXIT_OK
+
+
+def cmd_record_report(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        start_ms = _parse_utc_minute(args.start) if args.start else None
+        end_ms = _parse_utc_minute(args.end) if args.end else None
+    except (ConfigError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    data_dir = resolve_data_dir(cfg.app)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
+    exit_code = EXIT_OK
+    for symbol in args.symbol or cfg.app.recorder.symbols:
+        try:
+            text, has_data = build_report(data_dir.path, symbol, start_ms, end_ms)
+        except (RecorderStoreError, StoreError, ValueError) as exc:
+            print(f"ОШИБКА: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
+        print(f"\n{text}")
+        if not has_data:
+            exit_code = EXIT_FAILURE
+    return exit_code
 
 
 def cmd_bingx_probe_recorder(args: argparse.Namespace) -> int:

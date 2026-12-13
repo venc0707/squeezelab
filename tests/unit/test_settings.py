@@ -26,7 +26,7 @@ from squeezelab.app.settings import (
 REPO_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 PINNED_STRATEGY_HASH = "3a4474d65a98ddc6921bbe848a5b8ec54dab5fa34cbcd96e7773102cf60a2c66"
-PINNED_APP_HASH = "6890f83695a8c1fd8b2ef6615943cb02bf548c6998ef8300da1f7c224b1195d0"
+PINNED_APP_HASH = "db7f69b608b3157799fcb92239ca6b11b5a5457768f2685b97bd5a5dea155328"
 
 
 @pytest.fixture

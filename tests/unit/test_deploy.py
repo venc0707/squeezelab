@@ -21,6 +21,9 @@ UNITS = [
 ]
 
 
+RECORDER = "squeezelab-recorder.service"
+
+
 def directives(name: str) -> list[str]:
     """Строки юнита без комментариев и пустых."""
     lines = (DEPLOY / name).read_text(encoding="utf-8").splitlines()
@@ -32,6 +35,15 @@ def value(name: str, key: str) -> str:
         if line.startswith(f"{key}="):
             return line.split("=", 1)[1]
     raise AssertionError(f"{name}: нет {key}=")
+
+
+def test_recorder_unit_restarts_forever_and_requires_the_data_disk() -> None:
+    assert value(RECORDER, "ExecStart") == "@WORKDIR@/.venv/bin/squeezelab record"
+    assert value(RECORDER, "Restart") == "always"
+    assert value(RECORDER, "StartLimitIntervalSec") == "0"
+    assert value(RECORDER, "RequiresMountsFor") == "@DATA_DIR@"
+    assert value(RECORDER, "ReadWritePaths") == "@DATA_DIR@"
+    assert value(RECORDER, "User") == "@USER@"
 
 
 # --------------------------------------------------------------------- содержимое
@@ -175,6 +187,7 @@ def test_installer_renders_units_and_is_idempotent(tmp_path: Path) -> None:
     assert f"ExecStart=/bin/true -a {tmp_path / 'data'}/ {tmp_path / 'backup'}/" in backup
     assert (tmp_path / "backup").is_dir()
 
+    assert (systemd / RECORDER).is_file()
     stamps = {n: (systemd / n).stat().st_mtime_ns for n in UNITS}
     again = run_installer(tmp_path)
     assert again.returncode == 0, again.stderr
@@ -187,6 +200,16 @@ def test_installer_renders_units_and_is_idempotent(tmp_path: Path) -> None:
     repaired = run_installer(tmp_path)
     assert "установлен:" in repaired.stdout
     assert "@WORKDIR@" not in (systemd / "squeezelab-sync.service").read_text(encoding="utf-8")
+
+
+@pytestmark_posix
+@needs_venv
+def test_installer_can_skip_the_recorder(tmp_path: Path) -> None:
+    if _run_user() is None:
+        pytest.skip("нет подходящего пользователя")
+    result = run_installer(tmp_path, "--without-recorder")
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "systemd" / RECORDER).exists()
 
 
 @pytestmark_posix

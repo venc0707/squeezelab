@@ -8,6 +8,7 @@
     recorder/{поток}/{пара}/_segments/{день}/*.parquet   свежие сегменты, ещё не слитые
     recorder/recorder_events.jsonl                   события (gap, start, stop, clock, ...)
     recorder/recorder_state.json                     сердцебиение для обнаружения падения
+    recorder/recorder.lock                           замок: в каталог пишет только один рекордер
 
 Запись всегда атомарна (временный файл рядом, fsync, `os.replace`). Рекордер пишет сегмент раз в
 несколько минут, поэтому при падении теряются минуты, а не часы; раз в сутки сегменты дня
@@ -21,12 +22,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -82,6 +85,64 @@ KEYS = {"trades_1m": "ts_min", "oi": "ts_local", "funding": "ts_local"}
 
 class RecorderStoreError(Exception):
     pass
+
+
+class RecorderBusyError(RecorderStoreError):
+    """В этот каталог данных уже пишет другой рекордер."""
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock_fd(fd: int) -> None:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock_fd(fd: int) -> None:
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class InstanceLock:
+    """Замок на каталог данных. ОС снимает его сама, если процесс упал."""
+
+    def __init__(self, data_dir: Path | str) -> None:
+        self.path = Path(data_dir) / "recorder" / "recorder.lock"
+        self._handle: Any = None
+
+    def __enter__(self) -> Self:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.path.open("a+b")
+        try:
+            handle.seek(0)
+            _lock_fd(handle.fileno())
+        except OSError as exc:
+            handle.close()
+            raise RecorderBusyError(
+                f"другой рекордер уже пишет в {self.path.parent} "
+                "(служба squeezelab-recorder или второе окно)"
+            ) from exc
+        self._handle = handle
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._handle is not None:
+            self._handle.seek(0)
+            _unlock_fd(self._handle.fileno())
+            self._handle.close()
+            self._handle = None
 
 
 def day_of(ts_ms: int) -> date:
@@ -360,6 +421,8 @@ class RecorderState:
     last_alive_ms: int  # последнее сердцебиение
     stopped_cleanly: bool  # завершён ли предыдущий запуск корректно (SIGTERM)
     stopped_at_ms: int | None = None
+    flushed_ms: int | None = None  # последний полностью удачный сброс на диск
+    open_gaps: tuple[dict[str, Any], ...] = ()  # разрывы, не закрытые на момент записи
 
 
 def _state_path(data_dir: Path | str) -> Path:
@@ -371,6 +434,8 @@ def save_state(data_dir: Path | str, state: RecorderState) -> None:
         "last_alive_ms": state.last_alive_ms,
         "stopped_cleanly": state.stopped_cleanly,
         "stopped_at_ms": state.stopped_at_ms,
+        "flushed_ms": state.flushed_ms,
+        "open_gaps": list(state.open_gaps),
     }
     _atomic_write_bytes(_state_path(data_dir), json.dumps(payload).encode("utf-8"))
 
@@ -385,6 +450,8 @@ def load_state(data_dir: Path | str) -> RecorderState | None:
             int(raw["last_alive_ms"]),
             bool(raw["stopped_cleanly"]),
             None if raw.get("stopped_at_ms") is None else int(raw["stopped_at_ms"]),
+            None if raw.get("flushed_ms") is None else int(raw["flushed_ms"]),
+            tuple(dict(g) for g in raw.get("open_gaps", ())),
         )
     except (ValueError, KeyError, TypeError):
         return None  # повреждённое состояние = «предыдущий запуск неизвестен»

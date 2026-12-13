@@ -7,7 +7,9 @@
 - раз в `oi_interval_s` и `funding_interval_s` опрашивает REST: открытый интерес (с пересчётом по
   mark price: сырое значение, расчётная пара, цена и её вид) и premiumIndex (mark, index, funding);
 - следит за целостностью: переподключается с нарастающей паузой, «немой» поток (нет сообщений
-  `ws_silence_timeout_s`) считает обрывом, каждый разрыв описывает событием gap
+  `ws_silence_timeout_s`) и умершую подписку (нет сделок `ws_no_trades_timeout_s`) считает
+  обрывом; минуту закрывает только после сделки из следующей минуты (иначе зависшее соединение
+  дало бы `complete=true`); каждый разрыв описывает событием gap
   (`start`, `stop`, `ws_disconnect`, `rest_error`, `clock`) в `recorder_events.jsonl`;
 - раз в час сверяет часы с биржей: расхождение больше порога помечает минуты неполными;
 - сбрасывает накопленное сегментами раз в `flush_interval_s`, раз в сутки сливает сегменты;
@@ -55,6 +57,7 @@ from squeezelab.data.recorder_probe import DEFAULT_WS_URL, decode_message
 from squeezelab.data.recorder_store import (
     STREAMS,
     EventLog,
+    InstanceLock,
     RecorderState,
     SegmentStore,
     load_state,
@@ -81,6 +84,7 @@ class RecorderTiming:
     clock_s: float = 3600.0
     disk_s: float = 300.0
     silence_s: float = 30.0
+    no_trades_s: float = 120.0
     backoff_start_s: float = 1.0
     backoff_max_s: float = 60.0
     ack_timeout_s: float = 10.0
@@ -95,6 +99,7 @@ class RecorderTiming:
             funding_s=float(cfg.funding_interval_s),
             clock_s=float(cfg.clock_check_interval_s),
             silence_s=float(cfg.ws_silence_timeout_s),
+            no_trades_s=float(cfg.ws_no_trades_timeout_s),
             finalize_delay_s=cfg.trade_finalize_delay_s,
         )
 
@@ -135,7 +140,10 @@ class SymbolState:
     aggregator: TradeAggregator
     coverage: CoverageTracker = field(default_factory=CoverageTracker)
     ws_up: bool = False
-    last_alive_ms: int = 0
+    last_alive_ms: int = 0  # последнее любое сообщение, включая Ping
+    proven_ms: int = 0  # последнее доказательство живой подписки: ответ на неё или сделка
+    ws_gap: tuple[int, str] | None = None  # незакрытый разрыв потока: начало и причина
+    rest: dict[str, RestTracker] = field(default_factory=dict)
     pending: dict[str, list[dict[str, Any]]] = field(
         default_factory=lambda: {stream: [] for stream in STREAMS}
     )
@@ -177,6 +185,8 @@ class Recorder:
         self._started_ms = 0
         self._last_compact_day: str | None = None
         self._parse_errors = 0
+        self._flushed_ms = 0
+        self._alert_tasks: set[asyncio.Task[bool]] = set()
 
     # ---------------------------------------------------------------- вспомогательное
 
@@ -193,10 +203,13 @@ class Recorder:
         except OSError as exc:
             log.error("событие не записано (%s): %s", exc, event)
 
-    async def _alert(self, kind: str, text: str) -> None:
-        await asyncio.to_thread(self._alerts.notify, kind, text)
+    def _alert(self, kind: str, text: str) -> None:
+        """Отправляет тревогу в фоне: медленный Telegram не должен задерживать чтение потока."""
+        task = asyncio.create_task(asyncio.to_thread(self._alerts.notify, kind, text))
+        self._alert_tasks.add(task)
+        task.add_done_callback(self._alert_tasks.discard)
 
-    async def _record_gap(
+    def _record_gap(
         self, stream: str, symbol: str | None, start_ms: int, end_ms: int, reason: str, detail: str
     ) -> None:
         duration_s = max(0, end_ms - start_ms) / 1000
@@ -217,8 +230,8 @@ class Recorder:
             "разрыв %s %s: %.1f с, причина %s: %s", stream, symbol, duration_s, reason, detail
         )
         if duration_s >= self.cfg.gap_alert_after_s:
-            await self._alert(
-                f"gap:{stream}:{symbol}",
+            self._alert(
+                f"gap-end:{stream}:{symbol}",
                 f"SqueezeLab recorder: разрыв {stream} {symbol or ''} {duration_s / 60:.1f} мин, "
                 f"причина {reason}: {detail}",
             )
@@ -226,14 +239,24 @@ class Recorder:
     # ---------------------------------------------------------------------- запуск
 
     async def run(self, stop: asyncio.Event) -> None:
-        self._started_ms = self._now_ms()
-        first_minute = self._started_ms - self._started_ms % MINUTE_MS
+        """Пишет до события `stop`. RecorderBusyError, если каталог занят другим рекордером."""
+        with InstanceLock(self.data_dir):
+            await self._run(stop)
+
+    async def _run(self, stop: asyncio.Event) -> None:
+        self._started_ms = self._flushed_ms = self._now_ms()
+        # Часы сверяются до первой корзины: при сильно спешащих часах все сделки иначе
+        # оказались бы «опоздавшими» и пропали.
+        await self._check_clock()
+        exchange_now = self._now_ms() - self._offset_ms
+        first_minute = exchange_now - exchange_now % MINUTE_MS
         for symbol in self.cfg.symbols:
             self.symbols[symbol] = SymbolState(
                 symbol,
                 TradeAggregator(
                     first_minute, finalize_delay_ms=int(self.timing.finalize_delay_s * 1000)
                 ),
+                rest={name: RestTracker(name, symbol) for name in ("oi", "funding")},
             )
         await self._startup()
         tasks = [
@@ -264,19 +287,7 @@ class Recorder:
         now = self._now_ms()
         state = load_state(self.data_dir)
         if state is not None:
-            clean = state.stopped_cleanly
-            start = state.stopped_at_ms if clean and state.stopped_at_ms else state.last_alive_ms
-            if now > start:
-                await self._record_gap(
-                    "recorder",
-                    None,
-                    start,
-                    now,
-                    "stop" if clean else "start",
-                    "предыдущий запуск остановлен штатно"
-                    if clean
-                    else "предыдущий запуск не завершился корректно (падение, питание)",
-                )
+            self._record_downtime(state, now)
         self._event(
             {
                 "type": "start",
@@ -286,23 +297,106 @@ class Recorder:
                 "oi_value_unit": self.cfg.oi_value_unit,
             }
         )
-        await asyncio.to_thread(save_state, self.data_dir, RecorderState(now, False, None))
+        await self._save_heartbeat()
         await asyncio.to_thread(self._compact_all)
+
+    def _record_downtime(self, state: RecorderState, now: int) -> None:
+        """Описывает разрыв между прошлым запуском и этим."""
+        if state.stopped_cleanly and state.stopped_at_ms:
+            start, reason = state.stopped_at_ms, "stop"
+            detail = "предыдущий запуск остановлен штатно"
+        else:
+            start, reason = state.last_alive_ms, "start"
+            detail = "предыдущий запуск не завершился корректно (падение, питание)"
+            if state.flushed_ms is not None:
+                # То, что не успело попасть на диск, потеряно: разрыв начинается раньше
+                # последнего сердцебиения, с первой не гарантированно записанной минуты.
+                lag = int((self.timing.finalize_delay_s + self.timing.tick_s) * 1000)
+                safe = state.flushed_ms - lag
+                start = min(start, safe - safe % MINUTE_MS)
+        if now > start:
+            self._record_gap("recorder", None, start, now, reason, detail)
+        for gap in state.open_gaps:  # обрывы, начавшиеся до падения
+            try:
+                begin = int(gap["start_ms"])
+                if begin < start:
+                    self._record_gap(
+                        str(gap["stream"]),
+                        gap.get("symbol"),
+                        begin,
+                        start,
+                        str(gap["reason"]),
+                        str(gap.get("detail", "")),
+                    )
+            except (KeyError, TypeError, ValueError):
+                log.warning("незакрытый разрыв в состоянии не разобран: %r", gap)
+
+    def _open_gaps(self) -> list[dict[str, Any]]:
+        """Разрывы, которые идут прямо сейчас (ещё не восстановились)."""
+        gaps: list[dict[str, Any]] = []
+
+        def add(stream: str, symbol: str, start_ms: int, reason: str, detail: str) -> None:
+            gaps.append(
+                {
+                    "stream": stream,
+                    "symbol": symbol,
+                    "start_ms": start_ms,
+                    "reason": reason,
+                    "detail": detail,
+                }
+            )
+
+        for st in self.symbols.values():
+            if st.ws_gap is not None:
+                add("trades", st.symbol, st.ws_gap[0], "ws_disconnect", st.ws_gap[1])
+            if self._clock_bad_since is not None:
+                add("trades", st.symbol, self._clock_bad_since, "clock", "расхождение часов")
+            for name, tracker in st.rest.items():
+                if tracker.first_fail_ms is not None:
+                    begin = tracker.last_ok_ms or tracker.first_fail_ms
+                    add(name, st.symbol, begin, "rest_error", tracker.last_error)
+        return gaps
+
+    async def _save_heartbeat(self, stopped_at: int | None = None) -> None:
+        state = RecorderState(
+            self._now_ms(),
+            stopped_at is not None,
+            stopped_at,
+            self._flushed_ms,
+            () if stopped_at is not None else tuple(self._open_gaps()),
+        )
+        try:
+            await asyncio.to_thread(save_state, self.data_dir, state)
+        except OSError as exc:
+            log.error("сердцебиение не записано: %s", exc)
 
     async def _shutdown(self) -> None:
         now = self._now_ms()
-        off = self._offset_ms if self._clock_ok else 0
         for st in self.symbols.values():
-            st.coverage.disconnect(now)
+            # Давно без сделок: дальше последней покрытие не подтверждено.
+            st.coverage.disconnect(now if now - st.proven_ms <= 10_000 else st.proven_ms)
             # Допускаем корзины до конца текущей минуты: последняя неполная получит complete=false.
             bars = st.aggregator.pop_ready(
-                now - off + 2 * MINUTE_MS + int(self.timing.finalize_delay_s * 1000),
-                self._covers(st, off, now),
+                now - self._offset_ms + 2 * MINUTE_MS + int(self.timing.finalize_delay_s * 1000),
+                self._covers(st, self._offset_ms, now),
             )
             st.pending["trades_1m"].extend(b.as_row() for b in bars)
         await self._flush()
+        for gap in self._open_gaps():
+            self._record_gap(
+                gap["stream"],
+                gap["symbol"],
+                gap["start_ms"],
+                now,
+                gap["reason"],
+                gap["detail"],
+            )
         self._event({"type": "stop", "ts_ms": now})
-        await asyncio.to_thread(save_state, self.data_dir, RecorderState(now, True, now))
+        lost = any(rows for st in self.symbols.values() for rows in st.pending.values())
+        if not lost:  # иначе следующий запуск опишет потерю как разрыв после сбоя
+            await self._save_heartbeat(stopped_at=now)
+        if self._alert_tasks:
+            await asyncio.wait(self._alert_tasks, timeout=10)
 
     async def _supervise(self, name: str, factory: Callable[[], Any]) -> None:
         """Перезапускает внутреннюю задачу после неожиданной ошибки: рекордер не должен умирать."""
@@ -331,8 +425,6 @@ class Recorder:
     async def _trades_loop(self, st: SymbolState) -> None:
         t = self.timing
         backoff = t.backoff_start_s
-        gap_start: int | None = None
-        gap_detail = ""
         while True:
             try:
                 async with self._connect(
@@ -353,13 +445,13 @@ class Recorder:
                     )
                     await asyncio.wait_for(self._wait_ack(ws, st), timeout=t.ack_timeout_s)
                     now = self._now_ms()
-                    st.last_alive_ms = now
+                    st.last_alive_ms = st.proven_ms = now
                     self._set_ws_state(st, True, now)
-                    if gap_start is not None:
-                        await self._record_gap(
-                            "trades", st.symbol, gap_start, now, "ws_disconnect", gap_detail
+                    if st.ws_gap is not None:
+                        self._record_gap(
+                            "trades", st.symbol, st.ws_gap[0], now, "ws_disconnect", st.ws_gap[1]
                         )
-                        gap_start = None
+                        st.ws_gap = None
                     backoff = t.backoff_start_s
                     await self._read_trades(ws, st)
             except asyncio.CancelledError:
@@ -367,10 +459,11 @@ class Recorder:
             except Exception as exc:
                 detail = f"{type(exc).__name__}: {exc}"
                 if st.ws_up:
-                    self._set_ws_state(st, False, st.last_alive_ms)
-                if gap_start is None:
-                    gap_start = st.last_alive_ms or self._started_ms
-                gap_detail = detail
+                    self._set_ws_state(st, False, st.proven_ms)
+                if st.ws_gap is None:
+                    st.ws_gap = (st.proven_ms or self._started_ms, detail)
+                else:
+                    st.ws_gap = (st.ws_gap[0], detail)
                 log.warning("WebSocket %s: %s", st.symbol, detail)
             await self._sleep(backoff)
             backoff = min(backoff * 2, t.backoff_max_s)
@@ -394,8 +487,11 @@ class Recorder:
 
     async def _read_trades(self, ws: Any, st: SymbolState) -> None:
         silence_ms = int(self.timing.silence_s * 1000)
-        poll = min(self.timing.silence_s, 1.0)
+        no_trades_ms = int(self.timing.no_trades_s * 1000)
+        poll = min(self.timing.silence_s, self.timing.tick_s)
         while True:
+            if self._now_ms() - st.proven_ms > no_trades_ms:
+                raise TimeoutError(f"нет сделок дольше {self.timing.no_trades_s:g} с")
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=poll)
             except TimeoutError:
@@ -422,6 +518,7 @@ class Recorder:
             return
         if not trades:
             return
+        st.proven_ms = recv_ms
         for trade in trades:
             st.aggregator.add(trade, recv_ms)
         stats = st.aggregator.stats
@@ -439,7 +536,7 @@ class Recorder:
     # ------------------------------------------------------------------ опрос REST
 
     async def _funding_loop(self, st: SymbolState) -> None:
-        tracker = RestTracker("funding", st.symbol)
+        tracker = st.rest["funding"]
         while True:
             now = self._now_ms()
             try:
@@ -461,13 +558,11 @@ class Recorder:
                 )
                 gap = tracker.ok(now)
                 if gap:
-                    await self._record_gap(
-                        "funding", st.symbol, gap[0], gap[1], "rest_error", gap[2]
-                    )
+                    self._record_gap("funding", st.symbol, gap[0], gap[1], "rest_error", gap[2])
             await self._sleep(self.timing.funding_s)
 
     async def _oi_loop(self, st: SymbolState) -> None:
-        tracker = RestTracker("oi", st.symbol)
+        tracker = st.rest["oi"]
         while True:
             now = self._now_ms()
             try:
@@ -503,13 +598,10 @@ class Recorder:
             else:
                 gap = tracker.ok(now)
                 if gap:
-                    await self._record_gap("oi", st.symbol, gap[0], gap[1], "rest_error", gap[2])
+                    self._record_gap("oi", st.symbol, gap[0], gap[1], "rest_error", gap[2])
             await self._sleep(self.timing.oi_s)
 
     # --------------------------------------------------------------- общие циклы
-
-    def _offset(self) -> int:
-        return self._offset_ms if self._clock_ok else 0
 
     @staticmethod
     def _covers(st: SymbolState, off: int, now: int) -> Callable[[int, int], bool]:
@@ -523,9 +615,15 @@ class Recorder:
     async def _finalize_loop(self) -> None:
         while True:
             now = self._now_ms()
-            off = self._offset()
+            # Измеренное смещение применяется и при «плохих» часах: иначе спешащие часы
+            # закрывали бы минуты раньше сделок.
+            off = self._offset_ms
+            delay_ms = int(self.timing.finalize_delay_s * 1000)
             for st in self.symbols.values():
-                bars = st.aggregator.pop_ready(now - off, self._covers(st, off, now))
+                horizon = now - off
+                if st.ws_up:  # минута закрывается только после сделки из следующей
+                    horizon = min(horizon, st.proven_ms - off + delay_ms)
+                bars = st.aggregator.pop_ready(horizon, self._covers(st, off, now))
                 if bars:
                     st.pending["trades_1m"].extend(b.as_row() for b in bars)
                 st.coverage.prune(now - 2 * 3_600_000)
@@ -545,12 +643,14 @@ class Recorder:
 
     async def _flush(self) -> None:
         async with self._flush_lock:
+            started = self._now_ms()
             snapshots: list[tuple[str, str, list[dict[str, Any]]]] = []
             for st in self.symbols.values():
                 for stream, rows in st.pending.items():
                     if rows:
                         snapshots.append((st.symbol, stream, list(rows)))
                         rows.clear()
+            failed = []
             if snapshots:
                 failed = await asyncio.to_thread(self._write_snapshots, snapshots)
                 for symbol, stream, rows in failed:
@@ -562,6 +662,14 @@ class Recorder:
                             "detail": f"{stream} {symbol}: {len(rows)} строк",
                         }
                     )
+            if failed:
+                self._alert(
+                    "flush",
+                    "SqueezeLab recorder: данные не пишутся на диск (проверь диск и место); "
+                    "накопленное держится в памяти",
+                )
+            else:
+                self._flushed_ms = started
             today = datetime.fromtimestamp(self._now_ms() / 1000, tz=UTC).date().isoformat()
             if today != self._last_compact_day:
                 await asyncio.to_thread(self._compact_all)
@@ -585,10 +693,8 @@ class Recorder:
         last_stats = self._now_ms()
         while True:
             now = self._now_ms()
-            try:
-                await asyncio.to_thread(save_state, self.data_dir, RecorderState(now, False, None))
-            except OSError as exc:
-                log.error("сердцебиение не записано: %s", exc)
+            await self._save_heartbeat()
+            self._alert_open_gaps(now)
             if now - last_stats >= STATS_EVENT_EVERY_S * 1000:
                 last_stats = now
                 for st in self.symbols.values():
@@ -606,19 +712,34 @@ class Recorder:
                     )
             await self._sleep(self.timing.heartbeat_s)
 
+    def _alert_open_gaps(self, now: int) -> None:
+        """Тревога, пока разрыв идёт: ждать восстановления нельзя, данные теряются сейчас."""
+        for gap in self._open_gaps():
+            minutes = (now - gap["start_ms"]) / 60_000
+            if minutes * 60 >= self.cfg.gap_alert_after_s:
+                self._alert(
+                    f"gap:{gap['stream']}:{gap['symbol']}",
+                    f"SqueezeLab recorder: разрыв {gap['stream']} {gap['symbol']} идёт уже "
+                    f"{minutes:.0f} мин: {gap['detail']}",
+                )
+
+    async def _check_clock(self) -> bool:
+        t0 = self._now_ms()
+        try:
+            server = await asyncio.to_thread(fetch_server_time, self.rest)
+        except BingXError as exc:
+            log.warning("время биржи не получено: %s", exc)
+            return False
+        t1 = self._now_ms()
+        self._apply_clock((t0 + t1) // 2 - server, t1)
+        return True
+
     async def _clock_loop(self) -> None:
         while True:
-            t0 = self._now_ms()
-            try:
-                server = await asyncio.to_thread(fetch_server_time, self.rest)
-            except BingXError as exc:
-                log.warning("время биржи не получено: %s", exc)
-            else:
-                t1 = self._now_ms()
-                await self._apply_clock((t0 + t1) // 2 - server, t1)
-            await self._sleep(self.timing.clock_s)
+            checked = await self._check_clock()
+            await self._sleep(self.timing.clock_s if checked else min(60.0, self.timing.clock_s))
 
-    async def _apply_clock(self, offset_ms: int, now: int) -> None:
+    def _apply_clock(self, offset_ms: int, now: int) -> None:
         self._offset_ms = offset_ms
         bad = abs(offset_ms) > self.cfg.clock_max_offset_ms
         if bad and self._clock_ok:
@@ -627,7 +748,7 @@ class Recorder:
             for st in self.symbols.values():
                 st.coverage.disconnect(now)
             self._event({"type": "clock", "state": "bad", "offset_ms": offset_ms, "ts_ms": now})
-            await self._alert(
+            self._alert(
                 "clock",
                 f"SqueezeLab recorder: часы машины расходятся с биржей на {offset_ms} мс; "
                 "минуты помечаются неполными",
@@ -639,7 +760,7 @@ class Recorder:
             for st in self.symbols.values():
                 if st.ws_up:
                     st.coverage.connect(now)
-                await self._record_gap(
+                self._record_gap(
                     "trades",
                     st.symbol,
                     since,
@@ -662,7 +783,7 @@ class Recorder:
                 percent = usage.used / usage.total * 100 if usage.total else 0.0
                 if percent > self.cfg.disk_alert_percent:
                     self._event({"type": "disk", "percent": round(percent, 1)})
-                    await self._alert(
+                    self._alert(
                         "disk",
                         f"SqueezeLab recorder: диск данных заполнен на {percent:.0f} % "
                         f"(порог {self.cfg.disk_alert_percent} %)",

@@ -118,8 +118,9 @@ else
     systemctl daemon-reload
     systemctl enable --now squeezelab-sync.timer squeezelab-backup.timer
     if [[ "$WITH_RECORDER" == "1" ]]; then
+        # перезапуск изменённого юнита только если служба уже работала (без лишнего разрыва)
+        [[ "$recorder_changed" == "1" ]] && systemctl try-restart squeezelab-recorder.service
         systemctl enable --now squeezelab-recorder.service
-        [[ "$recorder_changed" == "1" ]] && systemctl restart squeezelab-recorder.service
         systemctl --no-pager --lines=0 status squeezelab-recorder.service || true
     fi
     systemctl list-timers 'squeezelab-*' --no-pager || true

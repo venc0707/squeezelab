@@ -10,6 +10,8 @@ RequiresMountsFor=@DATA_DIR@ @BACKUP_DIR@
 Type=oneshot
 User=@USER@
 ExecStart=@RSYNC@ -a @DATA_DIR@/ @BACKUP_DIR@/
+# 24: файл исчез во время копирования (рекордер заменил временный файл или слил сегменты).
+SuccessExitStatus=24
 Nice=10
 IOSchedulingClass=idle
 # Изоляция: читает данные, пишет только в каталог копии.

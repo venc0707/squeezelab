@@ -109,6 +109,8 @@ class RecorderConfig(_Strict):
     # поймать запоздавшие сообщения (поправка A).
     trade_finalize_delay_s: float = Field(default=5.0, ge=0, le=60)
     ws_silence_timeout_s: int = Field(default=30, ge=5, le=600)  # «немой» поток: переподключение
+    # Ping идут, а сделок нет дольше этого: подписка считается умершей, переподключение и gap.
+    ws_no_trades_timeout_s: int = Field(default=120, ge=10, le=3600)
     flush_interval_s: int = Field(default=300, ge=10, le=3600)  # сброс накопленного на диск
     gap_alert_after_s: int = Field(default=300, ge=10, le=86_400)  # разрыв длиннее: тревога
     disk_alert_percent: int = Field(default=80, ge=1, le=99)  # диск заполнен больше: тревога

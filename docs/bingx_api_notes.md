@@ -220,3 +220,15 @@
 Вывод для проекта: для OHLC (по ним строится детектор) ресемпл 15m из 1m совпадает с нативным
 на 9599 из 9600 баров; объём 15m из ресемпла может отличаться в среднем на доли процента, и при
 использовании объёма как признака (delta, CVD) об этом надо помнить.
+
+
+## 6. OI, funding и поток сделок (P01-T05, проба 2026-11-28, ПК и сервер)
+
+| Что | Наблюдение | Статус |
+|---|---|---|
+| OI | `/openApi/swap/v2/quote/openInterest`: `openInterest` (строка), `symbol`, `time`. Единица не названа: 12383721.87 не может быть в BNB; это USDT или контракты по 0,01 BNB | [проверено запросом]; единица не подтверждена |
+| Mark price и funding | `/openApi/swap/v2/quote/premiumIndex`: `markPrice`, `indexPrice`, `lastFundingRate`, `nextFundingTime`, `fundingIntervalHours`. `lastFundingRate` (0.000083) не равен последней выплате (0.0001): похоже на текущую оценку | [проверено запросом]; смысл ставки — вывод |
+| История funding | `/openApi/swap/v2/quote/fundingRate`: `fundingRate`, `fundingTime`, `markPrice`; 30 записей с шагом ровно 8 ч | [проверено запросом] |
+| Время биржи | `/openApi/swap/v2/server/time`: `serverTime` | [проверено запросом] |
+| Поток сделок | `wss://open-api-swap.bingx.com/swap-market`, подписка `BNB-USDT@trade`; сообщения gzip, биржа шлёт `Ping`, ждёт `Pong`; поля `t, q, p, T, m, s`; id `t` идут подряд | [проверено запросом] |
+| Поле `m` | сделки по лучшему bid идут с `m=true`, по ask с `m=false`: `m=true` — агрессор продавец | вывод; проверяет `record-report` |
