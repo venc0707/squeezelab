@@ -67,6 +67,7 @@ class Exchange:
         self.clock = clock
         self.skew_ms = skew_ms
         self.down = False
+        self.slow_time_ms = 0  # задержка ответа о времени (повторы внутри клиента)
         self.failing: set[str] = set()
         self.sockets: list[FakeSocket] = []
 
@@ -85,6 +86,8 @@ class Exchange:
         name = request.url.path.rsplit("/", 1)[1]
         if name in self.failing:
             return httpx.Response(200, json={"code": 100410, "msg": "busy", "data": None})
+        if name == "time":
+            self.clock.ms += self.slow_time_ms
         responses: dict[str, Any] = {
             "time": {"serverTime": self.clock.ms - self.skew_ms},
             "openInterest": {"openInterest": "1000000", "time": self.clock.ms},
@@ -420,6 +423,31 @@ def test_fast_machine_clock_does_not_throw_trades_away(tmp_path: Path) -> None:
 
     asyncio.run(scenario())
     assert read_events(tmp_path, types={"clock"})[0]["state"] == "bad"
+
+
+def test_slow_server_time_answer_is_not_a_clock_problem(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        h = Harness(tmp_path, M0)
+        h.exchange.slow_time_ms = 5_800  # середина запроса дала бы «-2900 мс»
+        async with h:
+            await settle()
+            assert h.alerts == []
+
+    asyncio.run(scenario())
+    assert read_events(tmp_path, types={"clock"}) == []
+
+
+def test_bad_clock_is_rechecked_soon_not_in_an_hour(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        h = Harness(tmp_path, M0, skew_ms=5_000, clock_retry_s=0.02)
+        async with h:
+            await until(lambda: h.alerts)
+            h.exchange.skew_ms = 0
+            await until(lambda: len(read_events(tmp_path, types={"clock"})) == 2)
+
+    asyncio.run(scenario())
+    assert [e["state"] for e in read_events(tmp_path, types={"clock"})] == ["bad", "ok"]
+    assert [g["reason"] for g in gaps(tmp_path, "trades")] == ["clock"]
 
 
 def test_rest_failures_become_one_gap_after_recovery(tmp_path: Path) -> None:

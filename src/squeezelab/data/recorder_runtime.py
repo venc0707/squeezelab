@@ -68,6 +68,8 @@ from squeezelab.notify.telegram import TelegramClient, TelegramError
 
 log = logging.getLogger("squeezelab.recorder")
 
+CLOCK_MAX_RTT_MS = 1000  # при более долгом ответе середина запроса ничего не говорит о часах
+CLOCK_SAMPLES = 3
 SUBSCRIBE_ID = "squeezelab-recorder"
 ALERT_MIN_INTERVAL_S = 1800.0
 STATS_EVENT_EVERY_S = 3600.0
@@ -91,6 +93,7 @@ class RecorderTiming:
     ack_timeout_s: float = 10.0
     restart_s: float = 5.0  # пауза перед перезапуском упавшей внутренней задачи
     finalize_delay_s: float = 5.0
+    clock_retry_s: float = 60.0  # повтор сверки, если часы «плохие» или сверить не удалось
     stagger_s: float = 7.0  # сдвиг старта соседних соединений, чтобы не замирали разом
 
     @classmethod
@@ -765,30 +768,61 @@ class Recorder:
         """Тревога, пока разрыв идёт: ждать восстановления нельзя, данные теряются сейчас."""
         for gap in self._open_gaps():
             minutes = (now - gap["start_ms"]) / 60_000
-            if minutes * 60 >= self.cfg.gap_alert_after_s:
-                self._alert(
-                    f"gap:{gap['stream']}:{gap['symbol']}",
-                    f"SqueezeLab recorder: разрыв {gap['stream']} {gap['symbol']} идёт уже "
-                    f"{minutes:.0f} мин: {gap['detail']}",
+            if minutes * 60 < self.cfg.gap_alert_after_s:
+                continue
+            if gap["reason"] == "clock":
+                text = (
+                    f"SqueezeLab recorder: часы расходятся с биржей уже {minutes:.0f} мин; "
+                    f"сделки {gap['symbol']} пишутся, но минуты помечаются неполными"
                 )
+            else:
+                text = (
+                    f"SqueezeLab recorder: разрыв {gap['stream']} {gap['symbol']} идёт уже "
+                    f"{minutes:.0f} мин: {gap['detail']}"
+                )
+            self._alert(f"gap:{gap['stream']}:{gap['symbol']}", text)
+
+    async def _measure_offset(self) -> tuple[int, int] | None:
+        """(время ответа, расхождение) по самому быстрому из нескольких запросов.
+
+        Клиент сам повторяет запрос с паузами, и такая задержка выглядела бы как расхождение
+        часов на половину своей длины.
+        """
+        best: tuple[int, int] | None = None
+        for _ in range(CLOCK_SAMPLES):
+            t0 = self._now_ms()
+            try:
+                server = await asyncio.to_thread(fetch_server_time, self.rest)
+            except BingXError as exc:
+                log.warning("время биржи не получено: %s", exc)
+                continue
+            t1 = self._now_ms()
+            sample = (t1 - t0, (t0 + t1) // 2 - server)
+            if best is None or sample[0] < best[0]:
+                best = sample
+            if sample[0] <= CLOCK_MAX_RTT_MS and abs(sample[1]) <= self.cfg.clock_max_offset_ms:
+                break
+        return best
 
     async def _check_clock(self) -> bool:
-        t0 = self._now_ms()
-        try:
-            server = await asyncio.to_thread(fetch_server_time, self.rest)
-        except BingXError as exc:
-            log.warning("время биржи не получено: %s", exc)
+        """True, если часы сверены и в порядке; иначе сверку надо скоро повторить."""
+        best = await self._measure_offset()
+        if best is None:
             return False
-        t1 = self._now_ms()
-        self._apply_clock((t0 + t1) // 2 - server, t1)
-        return True
+        rtt, offset = best
+        if rtt > CLOCK_MAX_RTT_MS:
+            log.warning("сверка часов не принята: ответ биржи шёл %d мс", rtt)
+            return False
+        self._apply_clock(offset, self._now_ms(), rtt)
+        return self._clock_ok
 
     async def _clock_loop(self) -> None:
         while True:
-            checked = await self._check_clock()
-            await self._sleep(self.timing.clock_s if checked else min(60.0, self.timing.clock_s))
+            ok = await self._check_clock()
+            t = self.timing
+            await self._sleep(t.clock_s if ok else min(t.clock_retry_s, t.clock_s))
 
-    def _apply_clock(self, offset_ms: int, now: int) -> None:
+    def _apply_clock(self, offset_ms: int, now: int, rtt_ms: int) -> None:
         self._offset_ms = offset_ms
         bad = abs(offset_ms) > self.cfg.clock_max_offset_ms
         if bad and self._clock_ok:
@@ -796,7 +830,15 @@ class Recorder:
             self._clock_bad_since = now
             for st in self.symbols.values():
                 st.coverage.disconnect(now)
-            self._event({"type": "clock", "state": "bad", "offset_ms": offset_ms, "ts_ms": now})
+            self._event(
+                {
+                    "type": "clock",
+                    "state": "bad",
+                    "offset_ms": offset_ms,
+                    "rtt_ms": rtt_ms,
+                    "ts_ms": now,
+                }
+            )
             self._alert(
                 "clock",
                 f"SqueezeLab recorder: часы машины расходятся с биржей на {offset_ms} мс; "

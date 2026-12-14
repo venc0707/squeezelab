@@ -1,12 +1,10 @@
 """Отчёт по записанному рекордером (P01-T05): сколько записано, разрывы и сверки с биржей.
 
-Три сверки отвечают на открытые вопросы; отчёт показывает числа и порогов приёмки не задаёт:
+Сверки отвечают на открытые вопросы; отчёт показывает числа и порогов приёмки не задаёт:
 
 - объём: `buy_qty + sell_qty` за целую минуту против `volume` минутной свечи (единица `volume` и
   потери сделок);
-- сторона агрессора: знак `buy_qty - sell_qty` против направления свечи;
-- единица OI: наклон изменения сырого OI по изменению цены. Значение в USDT движется вместе с
-  ценой (наклон около 1), значение в монетах или контрактах от цены напрямую не зависит.
+- сторона агрессора: знак `buy_qty - sell_qty` против направления свечи.
 """
 
 from __future__ import annotations
@@ -14,7 +12,6 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Sequence
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +19,6 @@ from squeezelab.data.models import Candle, format_ts
 from squeezelab.data.recorder_core import MINUTE_MS
 from squeezelab.data.recorder_store import read_events, read_funding, read_oi, read_trade_bars
 from squeezelab.data.store import CandleStore
-
-_OI_MAX_STEP_MS = 3 * MINUTE_MS
-_OI_MIN_STEPS = 100
 
 
 def _quantile(ordered: Sequence[float], q: float) -> float:
@@ -65,27 +59,6 @@ def _volume_lines(bars: list[dict[str, Any]], candles: dict[int, Candle]) -> lis
             "минут (заметно больше 50 %: правило m=true -> sell верно)"
         )
     return lines
-
-
-def _oi_slope(rows: list[dict[str, Any]]) -> tuple[float | None, int]:
-    """Наклон d ln(OI) по d ln(цена) по соседним опросам и число использованных шагов."""
-    xs: list[float] = []
-    ys: list[float] = []
-    for a, b in pairwise(rows):
-        if b["ts_local"] - a["ts_local"] > _OI_MAX_STEP_MS:
-            continue
-        if not (a["price"] and b["price"] and a["oi_raw"] > 0 and b["oi_raw"] > 0):
-            continue
-        xs.append(math.log(b["price"] / a["price"]))
-        ys.append(math.log(b["oi_raw"] / a["oi_raw"]))
-    if len(xs) < 2:
-        return None, len(xs)
-    mean_x, mean_y = sum(xs) / len(xs), sum(ys) / len(ys)
-    var = sum((x - mean_x) ** 2 for x in xs)
-    if var == 0:
-        return None, len(xs)
-    cov = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
-    return cov / var, len(xs)
 
 
 def _event_lines(events: list[dict[str, Any]]) -> list[str]:
@@ -160,16 +133,9 @@ def build_report(
     if oi:
         lines.append(
             f"  опросов {len(oi)}, единица по настройке: {oi[-1]['oi_unit']}; "
-            f"сырое значение: первое {oi[0]['oi_raw']:.2f}, последнее {oi[-1]['oi_raw']:.2f}"
+            f"сырое значение: первое {oi[0]['oi_raw']:.2f}, последнее {oi[-1]['oi_raw']:.2f}; "
+            f"в монетах: {oi[0]['oi_qty']:.0f} и {oi[-1]['oi_qty']:.0f}"
         )
-        slope, steps = _oi_slope(oi)
-        if slope is None or steps < _OI_MIN_STEPS:
-            lines.append(f"  наклон по цене: мало данных ({steps} шагов из {_OI_MIN_STEPS})")
-        else:
-            lines.append(
-                f"  наклон по цене: {slope:.2f} по {steps} шагам (около 1: значение в USDT; "
-                "около 0: в монетах или контрактах; судить по суткам записи и больше)"
-            )
     else:
         lines.append("  нет данных")
 

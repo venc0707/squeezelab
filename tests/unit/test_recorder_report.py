@@ -40,7 +40,7 @@ def fill(data_dir: Path, minutes: int = 120) -> None:
             {
                 "ts_local": ts,
                 "ts_exchange": ts,
-                "oi_raw": 20_000.0 * price,  # значение в USDT: наклон по цене равен 1
+                "oi_raw": 20_000.0 * price,  # значение в USDT
                 "oi_unit": "usdt",
                 "oi_qty": 20_000.0,
                 "oi_notional": 20_000.0 * price,
@@ -76,7 +76,7 @@ def test_report_shows_completeness_reconciliation_and_gaps(tmp_path: Path) -> No
     assert "медиана 1.000000" in text
     assert "минут без сделок при volume > 0: 0" in text
     assert "совпал с направлением свечи: 100.0 %" in text
-    assert "наклон по цене: 1.00 по 119 шагам" in text
+    assert "в монетах: 20000 и 20000" in text
     assert "разрыв trades (ws_disconnect): 1 шт, всего 90 с" in text
 
 
@@ -89,5 +89,5 @@ def test_cli_record_report(
     assert "нет данных" in capsys.readouterr().out
     fill(tmp_path, minutes=10)
     assert main(args) == 0
-    assert "мало данных (9 шагов" in capsys.readouterr().out
+    assert "опросов 10, единица по настройке: usdt" in capsys.readouterr().out
     assert main([*args, "--start", "вчера"]) == 2

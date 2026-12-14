@@ -226,7 +226,7 @@
 
 | Что | Наблюдение | Статус |
 |---|---|---|
-| OI | `/openApi/swap/v2/quote/openInterest`: `openInterest` (строка), `symbol`, `time`. Единица не названа: 12383721.87 не может быть в BNB; это USDT или контракты по 0,01 BNB | [проверено запросом]; единица не подтверждена |
+| OI | `/openApi/swap/v2/quote/openInterest`: `openInterest` (строка), `symbol`, `time`. Единица в ответе не названа. ccxt (`ts/src/bingx.ts`, `parseOpenInterest`) читает значение линейных свопов как сумму в USDT; 12383721.87 не может быть в BNB | [проверено запросом]; единица USDT по ccxt, не по документации BingX |
 | Mark price и funding | `/openApi/swap/v2/quote/premiumIndex`: `markPrice`, `indexPrice`, `lastFundingRate`, `nextFundingTime`, `fundingIntervalHours`. `lastFundingRate` (0.000083) не равен последней выплате (0.0001): похоже на текущую оценку | [проверено запросом]; смысл ставки — вывод |
 | История funding | `/openApi/swap/v2/quote/fundingRate`: `fundingRate`, `fundingTime`, `markPrice`; 30 записей с шагом ровно 8 ч | [проверено запросом] |
 | Время биржи | `/openApi/swap/v2/server/time`: `serverTime` | [проверено запросом] |
