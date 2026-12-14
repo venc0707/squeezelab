@@ -609,7 +609,11 @@ class Recorder:
                 )
                 gap = tracker.ok(now)
                 if gap:
-                    self._record_gap("funding", st.symbol, gap[0], gap[1], "rest_error", gap[2])
+                    # конец разрыва по ответу, а не по отправке запроса: повторы внутри клиента
+                    # длятся секунды, и занижать потерю нельзя
+                    self._record_gap(
+                        "funding", st.symbol, gap[0], self._now_ms(), "rest_error", gap[2]
+                    )
             await self._sleep(self.timing.funding_s)
 
     async def _oi_loop(self, st: SymbolState) -> None:
@@ -649,7 +653,7 @@ class Recorder:
             else:
                 gap = tracker.ok(now)
                 if gap:
-                    self._record_gap("oi", st.symbol, gap[0], gap[1], "rest_error", gap[2])
+                    self._record_gap("oi", st.symbol, gap[0], self._now_ms(), "rest_error", gap[2])
             await self._sleep(self.timing.oi_s)
 
     # --------------------------------------------------------------- общие циклы

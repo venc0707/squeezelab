@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+
 import pytest
 
 PROJECT_ENV = ("SQUEEZELAB_DATA_DIR", "SQUEEZELAB_CONFIG_DIR")
@@ -15,3 +18,13 @@ PROJECT_ENV = ("SQUEEZELAB_DATA_DIR", "SQUEEZELAB_CONFIG_DIR")
 def _isolate_project_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in PROJECT_ENV:
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging() -> Iterator[None]:
+    """Команды CLI настраивают корневой логгер на поток, который pytest закрывает после теста."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)

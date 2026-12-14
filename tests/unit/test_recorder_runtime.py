@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import gzip
 import json
+import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -69,6 +70,8 @@ class Exchange:
         self.down = False
         self.slow_time_ms = 0  # задержка ответа о времени (повторы внутри клиента)
         self.failing: set[str] = set()
+        self.hold: threading.Event | None = None  # задерживает ответ об OI
+        self.held = False
         self.sockets: list[FakeSocket] = []
 
     def connect(self, _url: str, **_kwargs: Any) -> contextlib.AbstractAsyncContextManager[Any]:
@@ -84,6 +87,9 @@ class Exchange:
 
     def rest(self, request: httpx.Request) -> httpx.Response:
         name = request.url.path.rsplit("/", 1)[1]
+        if name == "openInterest" and self.hold is not None:
+            self.held = True
+            self.hold.wait(timeout=5)
         if name in self.failing:
             return httpx.Response(200, json={"code": 100410, "msg": "busy", "data": None})
         if name == "time":
@@ -464,6 +470,26 @@ def test_rest_failures_become_one_gap_after_recovery(tmp_path: Path) -> None:
     (gap,) = gaps(tmp_path, "oi")
     assert gap["reason"] == "rest_error"
     assert "100410" in gap["detail"]
+    assert gap["end_ms"] == M0 + 120_000
+
+
+def test_rest_gap_ends_when_data_arrives_not_when_it_was_requested(tmp_path: Path) -> None:
+    release = threading.Event()
+
+    async def scenario() -> None:
+        async with Harness(tmp_path, M0) as h:
+            await until(lambda: h.state.pending["oi"])
+            h.exchange.failing.add("openInterest")
+            await until(lambda: h.state.rest["oi"].first_fail_ms is not None)
+            h.exchange.hold = release
+            await until(lambda: h.exchange.held)  # запрос отправлен в M0, ответа ещё нет
+            await h.live(M0 + 120_000)
+            h.exchange.failing.clear()
+            release.set()
+            await until(lambda: gaps(tmp_path, "oi"))
+
+    asyncio.run(scenario())
+    (gap,) = gaps(tmp_path, "oi")
     assert gap["end_ms"] == M0 + 120_000
 
 
