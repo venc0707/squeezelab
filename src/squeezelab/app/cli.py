@@ -84,6 +84,7 @@ from squeezelab.data.quality import (
     render_markdown,
     series_summary_line,
 )
+from squeezelab.data.recorder_diagnose import build_diagnose
 from squeezelab.data.recorder_probe import (
     DEFAULT_WS_URL,
     probe_rest,
@@ -346,6 +347,18 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--start", help='начало, UTC: "ГГГГ-ММ-ДД ЧЧ:ММ"')
     report.add_argument("--end", help="конец (не включается), UTC")
     report.set_defaults(handler=cmd_record_report)
+
+    diagnose = sub.add_parser(
+        "record-diagnose",
+        parents=[common],
+        help="диагностика записи рекордера: отклонения объёма от свечей и единица OI",
+    )
+    diagnose.add_argument(
+        "--symbol", action="append", help="пара; по умолчанию из recorder.symbols"
+    )
+    diagnose.add_argument("--start", help='начало, UTC: "ГГГГ-ММ-ДД ЧЧ:ММ"')
+    diagnose.add_argument("--end", help="конец (не включается), UTC")
+    diagnose.set_defaults(handler=cmd_record_diagnose)
 
     auth = sub.add_parser(
         "bingx-auth-check",
@@ -1038,6 +1051,36 @@ def cmd_record_report(args: argparse.Namespace) -> int:
         print(f"\n{text}")
         if not has_data:
             exit_code = EXIT_FAILURE
+    return exit_code
+
+
+def cmd_record_diagnose(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        start_ms = _parse_utc_minute(args.start) if args.start else None
+        end_ms = _parse_utc_minute(args.end) if args.end else None
+    except (ConfigError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    data_dir = resolve_data_dir(cfg.app)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
+    exit_code = EXIT_OK
+    for symbol in args.symbol or cfg.app.recorder.symbols:
+        try:
+            lines, has_data = build_diagnose(data_dir.path, symbol, start_ms, end_ms)
+        except (RecorderStoreError, StoreError, ValueError) as exc:
+            print(f"ОШИБКА: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
+        text = "\n".join(lines)
+        print(f"\n{text}")
+        if not has_data:
+            exit_code = EXIT_FAILURE
+            continue
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        path = Path(data_dir.path) / "reports" / f"record_diagnose_{symbol}_{stamp}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"```text\n{text}\n```\n", encoding="utf-8")
+        print(f"\nОтчёт: {path}")
     return exit_code
 
 
