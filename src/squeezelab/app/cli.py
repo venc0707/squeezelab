@@ -52,6 +52,16 @@ from squeezelab.data.downloader import (
     download_tf,
     render_report,
 )
+from squeezelab.data.funding import (
+    FundingError,
+    FundingStore,
+    download_funding,
+)
+from squeezelab.data.funding import (
+    render_report as render_funding_report,
+)
+from squeezelab.data.funding_compare import compare_funding
+from squeezelab.data.funding_probe import probe_funding
 from squeezelab.data.models import (
     detect_order,
     format_ts,
@@ -94,7 +104,7 @@ from squeezelab.data.recorder_probe import (
 )
 from squeezelab.data.recorder_report import build_report
 from squeezelab.data.recorder_runtime import Alerts, Recorder, build_alert_sender
-from squeezelab.data.recorder_store import RecorderBusyError, RecorderStoreError
+from squeezelab.data.recorder_store import RecorderBusyError, RecorderStoreError, read_funding
 from squeezelab.data.resample import (
     compare_layers,
     render_comparison,
@@ -247,6 +257,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     resample.set_defaults(handler=cmd_data_resample)
 
+    dl_funding = data_sub.add_parser(
+        "download-funding",
+        parents=[common],
+        help="загрузить историю funding в Parquet (funding/{пара}/{ГГГГ-ММ}.parquet)",
+    )
+    dl_funding.add_argument(
+        "--symbol", action="append", help="пара; по умолчанию первая из symbols"
+    )
+    dl_funding.add_argument("--start", default="2022-01-01T00:00", help="начало, UTC")
+    dl_funding.add_argument("--end", help="конец, UTC; по умолчанию сейчас")
+    dl_funding.add_argument(
+        "--interval-hours", type=float, default=8.0, help="интервал расчёта для размера окна"
+    )
+    dl_funding.add_argument(
+        "--base-url", default=LIVE_BASE_URL, help=f"REST, по умолчанию {LIVE_BASE_URL}"
+    )
+    dl_funding.set_defaults(handler=cmd_data_download_funding)
+
+    cmp_funding = data_sub.add_parser(
+        "funding-compare",
+        parents=[common],
+        help="сверить lastFundingRate рекордера с историей выплат и определить смысл поля",
+    )
+    cmp_funding.add_argument(
+        "--symbol", action="append", help="пара; по умолчанию из recorder.symbols"
+    )
+    cmp_funding.add_argument("--start", help="начало, UTC")
+    cmp_funding.add_argument("--end", help="конец (не включается), UTC")
+    cmp_funding.set_defaults(handler=cmd_data_funding_compare)
+
     notify = sub.add_parser(
         "notify-test",
         parents=[common],
@@ -318,6 +358,17 @@ def build_parser() -> argparse.ArgumentParser:
     recorder_probe.add_argument("--skip-rest", action="store_true", help="не проверять REST")
     recorder_probe.add_argument("--skip-ws", action="store_true", help="не проверять WebSocket")
     recorder_probe.set_defaults(handler=cmd_bingx_probe_recorder)
+
+    funding_probe = sub.add_parser(
+        "bingx-probe-funding",
+        parents=[common],
+        help="проба истории funding: как биржа применяет limit, startTime и endTime",
+    )
+    funding_probe.add_argument("--symbol", default=None, help="по умолчанию первая из symbols.yaml")
+    funding_probe.add_argument(
+        "--base-url", default=LIVE_BASE_URL, help=f"REST, по умолчанию {LIVE_BASE_URL}"
+    )
+    funding_probe.set_defaults(handler=cmd_bingx_probe_funding)
 
     record = sub.add_parser(
         "record",
@@ -1078,6 +1129,95 @@ def cmd_record_diagnose(args: argparse.Namespace) -> int:
             continue
         stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         path = Path(data_dir.path) / "reports" / f"record_diagnose_{symbol}_{stamp}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"```text\n{text}\n```\n", encoding="utf-8")
+        print(f"\nОтчёт: {path}")
+    return exit_code
+
+
+def cmd_bingx_probe_funding(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+    except ConfigError as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    symbol = args.symbol or cfg.symbols.symbols[0].symbol
+    configure_logging(cfg.app.log_level)
+    with BingXPublicClient(args.base_url) as client:
+        lines = probe_funding(client, symbol)
+    print("\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_data_download_funding(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        start_ms = _parse_utc_minute(args.start)
+        end_ms = _parse_utc_minute(args.end) if args.end else int(time.time() * 1000)
+        if args.interval_hours <= 0:
+            raise ValueError("--interval-hours: ожидается положительное число")
+        if end_ms <= start_ms:
+            raise ValueError("конец периода не позже начала")
+    except (ConfigError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    configure_logging(cfg.app.log_level)
+    data_dir = resolve_data_dir(cfg.app)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
+    store = FundingStore(data_dir.path)
+    limiter = RateLimiter()
+    exit_code = EXIT_OK
+    with BingXPublicClient(args.base_url) as client:
+        for symbol in args.symbol or [cfg.symbols.symbols[0].symbol]:
+            try:
+                report = download_funding(
+                    client,
+                    store,
+                    symbol,
+                    start_ms,
+                    end_ms,
+                    interval_ms=int(args.interval_hours * 3_600_000),
+                    wait=limiter.wait,
+                )
+            except (BingXError, FundingError, ValueError) as exc:
+                print(f"ОШИБКА {symbol}: {exc}", file=sys.stderr)
+                return EXIT_FAILURE
+            print("\n" + "\n".join(render_funding_report(report)))
+            if report.gaps:
+                exit_code = EXIT_GAPS
+    return exit_code
+
+
+def cmd_data_funding_compare(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        start_ms = _parse_utc_minute(args.start) if args.start else None
+        end_ms = _parse_utc_minute(args.end) if args.end else None
+    except (ConfigError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    data_dir = resolve_data_dir(cfg.app)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
+    exit_code = EXIT_OK
+    for symbol in args.symbol or cfg.app.recorder.symbols:
+        try:
+            rows = read_funding(data_dir.path, symbol, start_ms, end_ms)
+            history = FundingStore(data_dir.path).read(symbol)
+        except (RecorderStoreError, FundingError, ValueError) as exc:
+            print(f"ОШИБКА: {exc}", file=sys.stderr)
+            return EXIT_FAILURE
+        if not history:
+            print(f"\n{symbol}: истории funding нет: сначала `squeezelab data download-funding`")
+            exit_code = EXIT_FAILURE
+            continue
+        if not rows:
+            print(f"\n{symbol}: рекордер не записал funding за период")
+            exit_code = EXIT_FAILURE
+            continue
+        text = "\n".join(compare_funding(history, rows))
+        print(f"\n{text}")
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        path = Path(data_dir.path) / "reports" / f"funding_compare_{symbol}_{stamp}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"```text\n{text}\n```\n", encoding="utf-8")
         print(f"\nОтчёт: {path}")
