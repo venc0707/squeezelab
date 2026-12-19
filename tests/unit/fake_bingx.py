@@ -26,6 +26,7 @@ from typing import Literal
 import httpx
 
 from squeezelab.data.models import tf_to_ms
+from squeezelab.data.ratelimit import AdaptiveRateLimiter
 
 
 @dataclass(frozen=True)
@@ -159,3 +160,8 @@ class FakeBingX:
                 ts -= tf_ms
             picked.reverse()
         return picked
+
+
+def fast_adaptive(per_second: float, **kwargs: object) -> AdaptiveRateLimiter:
+    """Лимитер без пауз для тестов команд, подменяющий `squeezelab.app.cli.AdaptiveRateLimiter`."""
+    return AdaptiveRateLimiter(per_second, clock=lambda: 0.0, sleep=lambda _s: None, **kwargs)  # type: ignore[arg-type]

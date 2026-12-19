@@ -9,7 +9,7 @@ from itertools import pairwise
 from pathlib import Path
 
 import pytest
-from fake_bingx import Behaviour, FakeBingX, bar_values
+from fake_bingx import Behaviour, FakeBingX, bar_values, fast_adaptive
 
 from squeezelab.app.cli import main
 from squeezelab.data.bingx_rest import BingXError, BingXPublicClient
@@ -530,7 +530,7 @@ def _patch_cli(monkeypatch: pytest.MonkeyPatch, exchange: FakeBingX, tmp_path: P
         original(self, base_url, transport=exchange.transport, sleep=lambda _s: None)
 
     monkeypatch.setattr(BingXPublicClient, "__init__", patched)
-    monkeypatch.setattr("squeezelab.app.cli.RateLimiter", fast_limiter)
+    monkeypatch.setattr("squeezelab.app.cli.AdaptiveRateLimiter", fast_adaptive)
     monkeypatch.setattr(time, "sleep", lambda _s: None)  # паузы повторов после ошибок
     monkeypatch.setenv("SQUEEZELAB_DATA_DIR", str(tmp_path / "data"))
 

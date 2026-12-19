@@ -7,11 +7,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from fake_bingx import Behaviour, FakeBingX, bar_values
+from fake_bingx import Behaviour, FakeBingX, bar_values, fast_adaptive
 
 from squeezelab.app.cli import main
 from squeezelab.data.bingx_rest import BingXPublicClient
-from squeezelab.data.downloader import RateLimiter
 from squeezelab.data.models import Candle
 from squeezelab.data.reader import CandleReader, SourcedCandle, count_by_source
 from squeezelab.data.resample import (
@@ -517,10 +516,7 @@ def patch_exchange(monkeypatch: pytest.MonkeyPatch, exchange: FakeBingX) -> None
         original(self, base_url, transport=exchange.transport, sleep=lambda _s: None)
 
     monkeypatch.setattr(BingXPublicClient, "__init__", patched)
-    monkeypatch.setattr(
-        "squeezelab.app.cli.RateLimiter",
-        lambda: RateLimiter(clock=lambda: 0.0, sleep=lambda _s: None),
-    )
+    monkeypatch.setattr("squeezelab.app.cli.AdaptiveRateLimiter", fast_adaptive)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 
 

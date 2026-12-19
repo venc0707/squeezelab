@@ -141,6 +141,8 @@ class DownloaderConfig(_Strict):
     timeframes: list[str] = Field(
         default_factory=lambda: ["15m", "1m", "1h", "4h", "1d"], min_length=1
     )
+    # Запросов в секунду к BingX; при серии code=100410 скорость сама падает вдвое на 5 минут.
+    requests_per_second: float = Field(default=4.0, gt=0, le=10)
 
     @field_validator("symbols")
     @classmethod

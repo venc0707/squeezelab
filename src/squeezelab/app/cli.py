@@ -46,7 +46,6 @@ from squeezelab.data.bingx_rest import (
 from squeezelab.data.downloader import (
     DEFAULT_START,
     WINDOW_BARS,
-    RateLimiter,
     RetryingClient,
     RetryTally,
     download_tf,
@@ -69,6 +68,7 @@ from squeezelab.data.models import (
     is_contiguous,
     tf_to_ms,
 )
+from squeezelab.data.pairs import select_pairs, write_proposal
 from squeezelab.data.probe import (
     DEFAULT_ANCHOR,
     DEFAULT_VOLUME_BAR,
@@ -94,6 +94,7 @@ from squeezelab.data.quality import (
     render_markdown,
     series_summary_line,
 )
+from squeezelab.data.ratelimit import AdaptiveRateLimiter
 from squeezelab.data.recorder_diagnose import build_diagnose
 from squeezelab.data.recorder_probe import (
     DEFAULT_WS_URL,
@@ -256,6 +257,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--report-dir", default=None, help="каталог отчёта; по умолчанию {каталог данных}/reports"
     )
     resample.set_defaults(handler=cmd_data_resample)
+
+    pairs = data_sub.add_parser(
+        "pairs",
+        parents=[common],
+        help="отбор пар для пула: оборот, листинг, глубина истории; пишет pairs_proposal.md",
+    )
+    pairs.add_argument("--top", type=int, default=50, help="сколько пар предложить (50)")
+    pairs.add_argument(
+        "--candidates", type=int, default=90, help="сколько верхних по обороту проверить (90)"
+    )
+    pairs.add_argument(
+        "--min-depth-days", type=float, default=183, help="нужная глубина 1m в сутках (183)"
+    )
+    pairs.add_argument("--refresh", action="store_true", help="не брать глубину из кэша")
+    pairs.add_argument(
+        "--base-url", default=LIVE_BASE_URL, help=f"REST, по умолчанию {LIVE_BASE_URL}"
+    )
+    pairs.set_defaults(handler=cmd_data_pairs)
 
     dl_funding = data_sub.add_parser(
         "download-funding",
@@ -790,10 +809,10 @@ def cmd_data_sync(args: argparse.Namespace) -> int:
     exit_code = EXIT_OK
     remaining = 0
     with BingXPublicClient(args.base_url) as client:
-        limiter = RateLimiter()
+        limiter = _build_limiter(cfg)
         for symbol, tf in targets:
             tally = RetryTally()
-            fetcher = RetryingClient(client, time.sleep, tally)
+            fetcher = RetryingClient(client, time.sleep, tally, limiter)
             try:
                 stored = store.timestamps(symbol, tf)
                 if not stored:
@@ -984,7 +1003,7 @@ def cmd_data_download(args: argparse.Namespace) -> int:
     gaps = 0
     confirmed_total = 0
     with BingXPublicClient(args.base_url) as client:
-        limiter = RateLimiter()
+        limiter = _build_limiter(cfg)
         for symbol in symbols:
             for tf in tfs:
                 try:
@@ -1135,6 +1154,47 @@ def cmd_record_diagnose(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _build_limiter(cfg: ProjectConfig) -> AdaptiveRateLimiter:
+    def slowed(rate: float) -> None:
+        print(f"  ЗАМЕДЛЕНИЕ: серия code=100410, скорость {rate:g} запроса в секунду на 5 минут")
+
+    return AdaptiveRateLimiter(cfg.app.downloader.requests_per_second, on_slow=slowed)
+
+
+def cmd_data_pairs(args: argparse.Namespace) -> int:
+    try:
+        cfg = _load_config(args.config_dir)
+        if args.top < 1 or args.candidates < args.top or args.min_depth_days <= 0:
+            raise ValueError("--top >= 1, --candidates >= --top, --min-depth-days > 0")
+    except (ConfigError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    configure_logging(cfg.app.log_level)
+    data_dir = resolve_data_dir(cfg.app)
+    print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
+    limiter = _build_limiter(cfg)
+    try:
+        with BingXPublicClient(args.base_url) as client:
+            run = select_pairs(
+                client,
+                limiter,
+                data_dir.path,
+                top=args.top,
+                max_candidates=args.candidates,
+                min_depth_days=args.min_depth_days,
+                refresh=args.refresh,
+                progress=print,
+            )
+    except (BingXError, ValueError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        print("Повторный запуск продолжит с места остановки (глубина кэшируется на сутки).")
+        return EXIT_FAILURE
+    path = write_proposal(data_dir.path, run)
+    print(f"\nПринято пар: {len(run.accepted)} из {args.top}; запросов {run.requests}")
+    print(f"Предложение: {path}")
+    return EXIT_OK if run.accepted else EXIT_FAILURE
+
+
 def cmd_bingx_probe_funding(args: argparse.Namespace) -> int:
     try:
         cfg = _load_config(args.config_dir)
@@ -1165,7 +1225,7 @@ def cmd_data_download_funding(args: argparse.Namespace) -> int:
     data_dir = resolve_data_dir(cfg.app)
     print(f"Каталог данных: {data_dir.path} (источник: {data_dir.source})")
     store = FundingStore(data_dir.path)
-    limiter = RateLimiter()
+    limiter = _build_limiter(cfg)
     exit_code = EXIT_OK
     with BingXPublicClient(args.base_url) as client:
         for symbol in args.symbol or [cfg.symbols.symbols[0].symbol]:

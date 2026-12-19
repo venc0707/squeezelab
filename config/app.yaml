@@ -31,3 +31,4 @@ recorder:
 downloader:
   symbols: [BNB-USDT]
   timeframes: [15m, 1m, 1h, 4h, 1d]
+  requests_per_second: 4   # при серии code=100410 само падает вдвое на 5 минут

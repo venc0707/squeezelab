@@ -45,7 +45,7 @@ from squeezelab.data.bingx_rest import BingXError, BingXPublicClient, KlinesResp
 from squeezelab.data.history import KlinesFetcher, find_history_start
 from squeezelab.data.models import Candle, format_ts, is_candle_closed, tf_to_ms
 from squeezelab.data.store import CandleStore, WriteStats
-from squeezelab.data.sync import SyncReport, sync_gaps
+from squeezelab.data.sync import SyncReport, Waiter, sync_gaps
 
 WINDOW_BARS = 1000  # не больше наблюдаемого предела ответа биржи
 WINDOW_ATTEMPTS = 3  # попыток на окно, если в ответе не хватает свечей
@@ -163,10 +163,12 @@ class RetryingClient:
         client: BingXPublicClient,
         sleep: Callable[[float], None],
         report: RetryCounter,
+        limiter: object | None = None,
     ) -> None:
         self._client = client
         self._sleep = sleep
         self._report = report
+        self._note_error = getattr(limiter, "note_error", None)  # адаптивный лимитер
 
     def fetch_klines(
         self,
@@ -183,6 +185,8 @@ class RetryingClient:
                     symbol, interval, limit, start_time=start_time, end_time=end_time
                 )
             except BingXError as exc:
+                if self._note_error is not None:
+                    self._note_error(exc)
                 if delay is None:
                     raise
                 self._report.retries += 1
@@ -198,7 +202,7 @@ def _fetch_window(
     tf_ms: int,
     window: tuple[int, int],
     now_ms: int,
-    limiter: RateLimiter,
+    limiter: Waiter,
     report: DownloadReport,
     window_bars: int,
 ) -> dict[int, Candle]:
@@ -230,7 +234,7 @@ def download_tf(
     end_ms: int,
     *,
     now_ms: int,
-    limiter: RateLimiter,
+    limiter: Waiter,
     progress: Callable[[str], None] | None = None,
     window_bars: int = WINDOW_BARS,
     sleep: Callable[[float], None] = time.sleep,
@@ -250,7 +254,7 @@ def download_tf(
     )
     if end <= start:
         return report
-    fetcher = RetryingClient(client, sleep, report)
+    fetcher = RetryingClient(client, sleep, report, limiter)
     # Граница по бирже: самая новая свеча в выдаче формирующаяся, закрытые лежат строго раньше.
     limiter.wait()
     newest = fetcher.fetch_klines(symbol, tf, 1).candles
@@ -350,7 +354,7 @@ def _close_gaps(
     start: int,
     end: int,
     now_ms: int,
-    limiter: RateLimiter,
+    limiter: Waiter,
     sleep: Callable[[float], None],
     report: DownloadReport,
 ) -> None:
